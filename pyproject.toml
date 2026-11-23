@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "SPH fluid / FSI / SWE simulator on the web with LLM control (local compute, Taichi GPU)"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-dependencies = ["simweb-core", "numpy>=1.26", "taichi>=1.7"]
+dependencies = ["simweb-core", "numpy>=1.26", "scipy>=1.11", "taichi>=1.7"]
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
