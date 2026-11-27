@@ -1,0 +1,22 @@
+.modes{display:flex;gap:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.modes button{width:auto;border:none;border-radius:0;padding:6px 14px;background:transparent;color:var(--mute);font-weight:600}
+.modes button.on{background:var(--accent);color:#04121c}
+.subtitle{padding:0 16px 10px;color:var(--mute);font-size:12px}
+.item select{padding:3px 5px;font-size:11px;width:auto}
+.item .grow{flex:1}
+.item .edit label{font-size:10px}
+.item .edit{flex-wrap:wrap}
+.item .edit input,.item .edit select{width:76px}
+#viewbar{flex-wrap:wrap;right:12px}
+#gl.pick{cursor:crosshair}
+button.armed{border-color:var(--warn);color:var(--warn)}
+#tables{padding:0 14px 8px;display:flex;flex-wrap:wrap;gap:8px 28px;align-items:flex-start}
+#tables table{border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+#tables th,#tables td{border-bottom:1px solid var(--line);padding:3px 10px;text-align:right}
+#tables th:first-child,#tables td:first-child{text-align:left}
+#tables th{color:var(--mute);font-weight:400}
+#tables caption{text-align:left;color:var(--mute);font-size:11px;padding:4px 0}
+#runInfo{min-height:16px}
+.bar{height:4px;background:var(--panel2);border-radius:2px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:var(--accent);width:0}
+button:disabled{opacity:.45;cursor:default}

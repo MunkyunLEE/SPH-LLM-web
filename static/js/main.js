@@ -1,0 +1,615 @@
+import { THREE, createViewer, setLegend } from '../core/js/viewer.js';
+import { $, el, fmt, download } from '../core/js/util.js';
+import { parseOBJ, parseSTL, mergeModels, defaultRoles } from './geom.js';
+import { buildGrid, autoDx, domainBox, cellOf, worldToGrid, cellsInRadius, WALL } from './grid.js';
+import { fillSpill } from './fillspill.js';
+import { createRunner } from './runner.js';
+import { gpuAvailable, isSoftware } from './swe_gpu.js';
+import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, marker } from './view.js';
+import { parse as parseRule, CHIPS } from './rules.js';
+import * as R from './results.js';
+
+const V = createViewer($('gl'), $('gizmo'));
+V.start();
+const DEF = { dx: 1, overlap: 0.5, thin: true, open: false, n: 0.03, tEnd: 1800, cfl: 0.4, hWet: 0.01, device: 'auto' };
+const S = { model: null, roles: [], name: '', G: null, P: { ...DEF }, sources: [], drains: [], probes: [], meshes: [], water: null, res: null, run: null, pick: null, undo: [], presets: [], seq: 1, mode: 'out' };
+window.__S = S;
+
+const note = (msg, err) => {
+  $('runInfo').textContent = msg;
+  $('runInfo').style.color = err ? 'var(--err)' : '';
+};
+
+function snapshot() {
+  return JSON.stringify({ P: S.P, sources: S.sources, drains: S.drains, probes: S.probes.map((p) => ({ id: p.id, x: p.x, y: p.y })) });
+}
+function pushUndo() {
+  S.undo.push(snapshot());
+  if (S.undo.length > 50) S.undo.shift();
+  $('undo').disabled = false;
+}
+function restore(js) {
+  const o = JSON.parse(js);
+  const regrid = o.P.dx !== S.P.dx || o.P.overlap !== S.P.overlap || o.P.thin !== S.P.thin;
+  S.P = o.P;
+  S.sources = o.sources;
+  S.drains = o.drains;
+  S.probes = o.probes.map((p) => ({ ...p, t: [], h: [] }));
+  syncForm();
+  if (regrid && S.model) makeGrid();
+  else refresh();
+}
+
+function syncForm() {
+  const P = S.P;
+  $('dx').value = P.dx;
+  $('overlap').value = Math.round(P.overlap * 100);
+  $('thin').checked = P.thin;
+  $('open').value = P.open ? '1' : '0';
+  $('device').value = P.device;
+  $('tEnd').value = +(P.tEnd / 60).toFixed(3);
+  $('n').value = P.n;
+  $('cfl').value = P.cfl;
+  $('hWet').value = +(P.hWet * 1000).toFixed(2);
+}
+function readForm() {
+  const P = S.P;
+  P.dx = +$('dx').value || P.dx;
+  P.overlap = Math.min(1, Math.max(0.05, (+$('overlap').value || 50) / 100));
+  P.thin = $('thin').checked;
+  P.open = $('open').value === '1';
+  P.device = $('device').value;
+  P.tEnd = (+$('tEnd').value || 30) * 60;
+  P.n = +$('n').value;
+  P.cfl = Math.min(0.5, Math.max(0.05, +$('cfl').value || 0.4));
+  P.hWet = Math.max(0.0005, (+$('hWet').value || 10) / 1000);
+}
+for (const id of ['open', 'device', 'tEnd', 'n', 'cfl', 'hWet']) $(id).addEventListener('change', () => { pushUndo(); readForm(); refresh(); });
+for (const id of ['dx', 'overlap', 'thin']) $(id).addEventListener('change', () => { pushUndo(); readForm(); $('gridState').textContent = '다시 만들어야 함'; });
+
+async function loadFiles(files) {
+  const unit = $('fileUnit').value;
+  const ms = [];
+  for (const f of files) {
+    if (/\.stl$/i.test(f.name)) ms.push(parseSTL(f.buf || (await f.file.arrayBuffer()), unit, f.name.replace(/\.stl$/i, '')));
+    else ms.push(parseOBJ(f.text ?? (await f.file.text()), unit));
+  }
+  const m = ms.length === 1 ? ms[0] : mergeModels(ms);
+  S.model = m;
+  S.name = files.map((f) => f.name).join(', ');
+  S.roles = defaultRoles(m);
+  S.G = null;
+  S.res = null;
+  clearResult();
+  return m;
+}
+
+function orgOf() {
+  const b = domainBox(S.model, S.roles);
+  return [b.lo[0], b.lo[1], S.model.lo[2]];
+}
+
+function showModel(fit = true) {
+  const org = S.G ? S.G.org : orgOf();
+  S.org = org;
+  S.meshes = drawModel(V, S.model, S.roles, org);
+  if (fit) {
+    const lo = [0, 0, 0];
+    const hi = [(S.model.hi[0] - org[0]) / 1000, (S.model.hi[1] - org[1]) / 1000, (S.model.hi[2] - org[2]) / 1000];
+    V.fitBox([(S.model.lo[0] - org[0]) / 1000, (S.model.lo[1] - org[1]) / 1000, lo[2]], hi);
+  }
+  const m = S.model;
+  const sz = [0, 1, 2].map((k) => ((m.hi[k] - m.lo[k]) / 1000).toFixed(1));
+  $('modelInfo').textContent = `${S.name}\n삼각형 ${fmt(m.tris.length / 3)} · 그룹 ${m.groups.length} · 크기 ${sz.join(' × ')} m\n원점 이동 (${org.map((v) => Math.round(v)).join(', ')}) mm, 내부 계산은 m`;
+  renderGroups();
+  markers();
+}
+
+function renderGroups() {
+  const L = $('groupList');
+  L.innerHTML = '';
+  S.model.groups.forEach((g, i) => {
+    const it = el('div', 'item');
+    const top = el('div', 'top');
+    top.append(el('span', 'grow', g));
+    const sel = document.createElement('select');
+    for (const [v, t] of [['terrain', '지형 · 바닥'], ['structure', '구조물'], ['ignore', '계산 제외']]) {
+      const o = new Option(t, v);
+      o.selected = S.roles[i] === v;
+      sel.append(o);
+    }
+    sel.onchange = () => {
+      S.roles[i] = sel.value;
+      S.G = null;
+      $('gridState').textContent = '다시 만들어야 함';
+      showModel(false);
+    };
+    top.append(sel);
+    it.append(top);
+    L.append(it);
+  });
+}
+
+function makeGrid() {
+  if (!S.model) return note('먼저 형상을 불러와 주세요', true);
+  readForm();
+  try {
+    S.G = buildGrid(S.model, S.roles, { dx: S.P.dx, overlap: S.P.overlap, thinWalls: S.P.thin });
+  } catch (e) {
+    return note(e.message, true);
+  }
+  const G = S.G;
+  showModel(false);
+  const vx = drawVoxels(V, G);
+  const ne = drawCrests(V, G);
+  drawBed(V, G);
+  S.water = new WaterLayer(V, G);
+  S.res = null;
+  clearResult();
+  applyVis();
+  $('gridState').textContent = `${G.nx} × ${G.ny}`;
+  $('gridInfo').textContent = `칸 ${fmt(G.nx * G.ny)} (${G.dx} m) · 높이 방향 ${G.vox.nz}층 (${fmt(G.vox.dz)} m)\n켜진 복셀 ${fmt(G.stats.voxels)}${vx.total > vx.shown ? ` (표시 ${fmt(vx.shown)})` : ''} · 막힌 칸 ${fmt(G.stats.struct)} · 얇은 벽 경계면 ${fmt(ne)}\n복셀 판정: 칸 안 ${G.stats.sub}×${G.stats.sub} 수직선, 겹침 ${Math.round(G.overlap * 100)}% 이상 · ${G.stats.ms.toFixed(0)} ms`;
+  refresh();
+}
+
+function cellAt(o) {
+  const G = S.G;
+  const [x, y] = worldToGrid(G, o.x, o.y);
+  return cellOf(G, x, y);
+}
+function cellsFor(o) {
+  const c = cellAt(o);
+  return c < 0 ? [] : cellsInRadius(S.G, c, o.r ?? 0);
+}
+const srcVolume = (s) => (s.mode === 'volume' ? s.V : (s.Q * (s.dur || 0)) / 1000);
+const local = (o, zOff = 0) => {
+  const x = (o.x - S.org[0]) / 1000;
+  const y = (o.y - S.org[1]) / 1000;
+  let z = 0;
+  if (S.G) {
+    const c = cellOf(S.G, x, y);
+    if (c >= 0) z = S.G.bed[c] >= WALL * 0.5 ? S.G.zmin : S.G.bed[c];
+  }
+  return [x, y, z + zOff];
+};
+
+function markers() {
+  const g = V.group('markers');
+  V.clear(g);
+  if (!S.model) return;
+  for (const s of S.sources) g.add(marker(V, 'source', ...local(s), Math.max(0.3, s.r || 0.3)));
+  for (const d of S.drains) g.add(marker(V, 'drain', ...local(d), 0.3));
+  for (const p of S.probes) g.add(marker(V, 'probe', ...local(p), 0.3));
+}
+
+function listRow(L, o, desc, fields) {
+  const it = el('div', 'item');
+  const top = el('div', 'top');
+  const lab = el('span', 'grow');
+  lab.append(el('span', 'id', o.id), document.createTextNode(desc));
+  const x = el('button', 'x', '×');
+  x.type = 'button';
+  top.append(lab, x);
+  it.append(top);
+  if (fields) {
+    const ed = el('div', 'edit');
+    for (const f of fields) ed.append(f);
+    it.append(ed);
+  }
+  L.append(it);
+  return x;
+}
+function numField(label, obj, key, k = 1, cb) {
+  const w = el('label', '', label);
+  const i = document.createElement('input');
+  i.type = 'number';
+  i.step = 'any';
+  i.value = obj[key] == null ? '' : +(obj[key] / k).toFixed(4);
+  i.onchange = () => {
+    pushUndo();
+    obj[key] = i.value === '' ? null : +i.value * k;
+    (cb || refresh)();
+  };
+  w.append(i);
+  return w;
+}
+
+function refresh() {
+  const sl = $('srcList');
+  sl.innerHTML = '';
+  S.sources.forEach((s, k) => {
+    const mode = document.createElement('select');
+    mode.append(new Option('총량', 'volume', false, s.mode === 'volume'), new Option('유량', 'flow', false, s.mode === 'flow'));
+    mode.onchange = () => { pushUndo(); s.mode = mode.value; refresh(); };
+    const wm = el('label', '', '방식');
+    wm.append(mode);
+    const f = s.mode === 'volume'
+      ? [wm, numField('총량 m³', s, 'V'), numField('방출 s (0=순간)', s, 'T'), numField('반경 m', s, 'r')]
+      : [wm, numField('유량 L/s', s, 'Q'), numField('지속 s', s, 'dur'), numField('반경 m', s, 'r')];
+    const desc = s.mode === 'volume' ? `${fmt(s.V)} m³ · ${s.T === 0 ? '순간' : (s.T ?? 60) + ' s'}` : `${fmt(s.Q)} L/s × ${fmt(s.dur)} s = ${fmt(srcVolume(s))} m³`;
+    listRow(sl, s, desc, f).onclick = () => { pushUndo(); S.sources.splice(k, 1); refresh(); };
+  });
+  $('srcCount').textContent = S.sources.length ? `${S.sources.length}개 · 합계 ${fmt(S.sources.reduce((a, s) => a + srcVolume(s), 0))} m³` : '';
+  const dl = $('drList');
+  dl.innerHTML = '';
+  S.drains.forEach((d, k) => listRow(dl, d, `${fmt(d.Q)} L/s`, [numField('용량 L/s', d, 'Q')]).onclick = () => { pushUndo(); S.drains.splice(k, 1); refresh(); });
+  $('drCount').textContent = S.drains.length ? `${S.drains.length}개` : '';
+  const pl = $('prList');
+  pl.innerHTML = '';
+  S.probes.forEach((p, k) => listRow(pl, p, `(${fmt(p.x / 1000)}, ${fmt(p.y / 1000)}) m`).onclick = () => { S.probes.splice(k, 1); refresh(); R.plots(S); });
+  $('prCount').textContent = S.probes.length ? `${S.probes.length}개` : '';
+  if (!S.sources.length) $('srcList').append(el('div', 'empty', '유입 위치가 없습니다. 화면에서 찍거나 문장으로 지정해 주세요.'));
+  warnings();
+  markers();
+}
+
+function warnings() {
+  const w = [];
+  if (S.model && !S.G) w.push(['격자를 아직 만들지 않았습니다. 실행하면 자동으로 만듭니다.']);
+  if (S.G) {
+    for (const s of S.sources) if (!cellsFor(s).length) w.push([`${s.id}: 계산 영역 밖이거나 막힌 칸입니다`, 1]);
+    const N = S.G.nx * S.G.ny;
+    if (N > 1.5e6) w.push([`칸 ${fmt(N)}: CPU 로는 오래 걸립니다`]);
+  }
+  if (S.sources.length > 8) w.push(['유입은 8개까지만 계산합니다', 1]);
+  $('warnings').replaceChildren(...w.map(([t, e]) => el('div', e ? 'err' : '', t)));
+}
+
+function addAt(kind, X, Y, extra = {}) {
+  pushUndo();
+  if (kind === 'source') S.sources.push({ id: 's' + S.seq++, x: X, y: Y, r: S.P.dx * 1.5, mode: 'volume', V: 50, T: 60, Q: 20, dur: 600, ...extra });
+  if (kind === 'drain') S.drains.push({ id: 'd' + S.seq++, x: X, y: Y, Q: 10, ...extra });
+  if (kind === 'probe') S.probes.push({ id: 'p' + S.seq++, x: X, y: Y, t: [], h: [] });
+  refresh();
+}
+
+function arm(kind) {
+  S.pick = S.pick === kind ? null : kind;
+  for (const [k, id] of [['source', 'pickSrc'], ['drain', 'pickDrain'], ['probe', 'pickProbe']]) $(id).classList.toggle('armed', S.pick === k);
+  $('gl').classList.toggle('pick', !!S.pick);
+  $('hud').textContent = S.pick ? '지형을 클릭해 위치를 지정해 주세요 (Esc 취소)' : '';
+}
+$('pickSrc').onclick = () => arm('source');
+$('pickDrain').onclick = () => arm('drain');
+$('pickProbe').onclick = () => arm('probe');
+addEventListener('keydown', (e) => e.key === 'Escape' && S.pick && arm(S.pick));
+
+const ray = new THREE.Raycaster();
+let down = null;
+$('gl').addEventListener('pointerdown', (e) => (down = [e.clientX, e.clientY]));
+$('gl').addEventListener('pointerup', (e) => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+  const r = $('gl').getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), V.camera);
+  const targets = S.meshes.filter((m) => m.userData.terrain);
+  if (V.groups.bed && V.groups.bed.visible) targets.push(...V.groups.bed.children);
+  const hit = ray.intersectObjects(targets, false)[0];
+  if (!hit) return;
+  const X = hit.point.x * 1000 + S.org[0];
+  const Y = hit.point.y * 1000 + S.org[1];
+  if (S.pick) {
+    addAt(S.pick, X, Y);
+    arm(S.pick);
+    return;
+  }
+  R.pickInfo(S, X, Y, hit.point.z);
+});
+
+function hydroOf(s) {
+  if (s.mode === 'flow') {
+    const q = s.Q / 1000;
+    return [[0, q], [Math.max(s.dur || 0, 1e-3), q], [Math.max(s.dur || 0, 1e-3) + 1e-3, 0]];
+  }
+  const T = s.T == null ? 60 : s.T;
+  const q = s.V / T;
+  return [[0, q], [T, q], [T + 1e-3, 0]];
+}
+
+function solverCfg() {
+  const G = S.G;
+  const A = G.dx * G.dx;
+  const N = G.nx * G.ny;
+  let h0 = null;
+  const sources = [];
+  for (const s of S.sources.slice(0, 8)) {
+    const cells = cellsFor(s);
+    if (!cells.length) continue;
+    if (s.mode === 'volume' && s.T === 0) {
+      h0 = h0 || new Float64Array(N);
+      for (const c of cells) h0[c] += s.V / (cells.length * A);
+    } else sources.push({ cells, hydro: hydroOf(s) });
+  }
+  const drains = S.drains.map((d) => ({ cells: cellsFor({ ...d, r: 0 }), Q: d.Q / 1000 })).filter((d) => d.cells.length);
+  return { n: S.P.n, cfl: S.P.cfl, open: S.P.open, hWet: S.P.hWet, tEnd: S.P.tEnd, sources, drains, h0, dtMax: 5 };
+}
+
+function ensureGrid() {
+  readForm();
+  if (!S.model) {
+    note('먼저 형상을 불러와 주세요', true);
+    return false;
+  }
+  if (!S.G || S.G.dx !== S.P.dx || S.G.overlap !== S.P.overlap) makeGrid();
+  if (!S.G) return false;
+  if (!S.sources.length) {
+    note('물 유입 위치가 없습니다', true);
+    return false;
+  }
+  return true;
+}
+
+function runQuick() {
+  if (!ensureGrid()) return;
+  const src = S.sources.map((s) => ({ cells: cellsFor(s), V: srcVolume(s) }));
+  const r = fillSpill(S.G, src, { open: S.P.open });
+  S.res = R.fromQuick(S, r);
+  note(`빠른 판정 ${r.ms.toFixed(0)} ms · 유입 ${fmt(r.vin)} m³ · 고임 ${fmt(r.stored)} m³ · 영역 밖 ${fmt(r.lost)} m³ · 웅덩이 ${r.lakes}곳${S.drains.length ? ' · 배수구는 빠른 판정에서 무시' : ''}`);
+  R.show(S, V, 'h');
+}
+
+async function runTime() {
+  if (S.run) return;
+  if (!ensureGrid()) return;
+  const G = S.G;
+  const cfg = solverCfg();
+  const N = G.nx * G.ny;
+  const maxFrames = Math.max(20, Math.min(150, Math.floor(3e8 / (4 * N))));
+  const every = S.P.tEnd / maxFrames;
+  for (const p of S.probes) { p.t = []; p.h = []; p.c = cellAt(p); }
+  let runner;
+  try {
+    note('계산 준비 중…');
+    runner = await createRunner(G, cfg, S.P.device);
+  } catch (e) {
+    return note(e.message, true);
+  }
+  const res = R.fromTime(S, runner);
+  res.v0 = cfg.h0 ? cfg.h0.reduce((a, b) => a + b, 0) * G.dx * G.dx : 0;
+  S.res = res;
+  S.run = runner;
+  $('stop').disabled = false;
+  $('runTime').disabled = true;
+  const wall0 = performance.now();
+  let nextFrame = 0;
+  let last = null;
+  let lastRead = 0;
+  try {
+    while (S.run === runner) {
+      const due = runner.t >= nextFrame - 1e-6 || runner.t >= S.P.tEnd - 1e-6;
+      const rd = due || performance.now() - lastRead > 300;
+      const st = await runner.advance(rd ? 40 : 80, rd);
+      if (rd) {
+        lastRead = performance.now();
+        last = st;
+        R.ingest(S, res, st, due);
+        if (due) nextFrame = Math.floor(st.t / every + 1) * every;
+      }
+      const el2 = (performance.now() - wall0) / 1000;
+      note(`${runner.label} · ${fmt(st.t)} / ${fmt(S.P.tEnd)} s · 스텝 ${fmt(st.steps)} · dt ${fmt(st.dt)} s · 경과 ${el2.toFixed(1)} s · 실제 시간 대비 ${fmt(st.t / Math.max(el2, 1e-3))}배`);
+      if (st.t >= S.P.tEnd - 1e-6 || st.dt <= 0) {
+        if (!rd) {
+          last = await runner.advance(1, true);
+          R.ingest(S, res, last, true);
+        }
+        break;
+      }
+    }
+  } catch (e) {
+    note('계산 오류: ' + e.message, true);
+  }
+  const wall = (performance.now() - wall0) / 1000;
+  res.wall = wall;
+  res.device = runner.label;
+  if (last) R.finish(S, res, last);
+  runner.destroy();
+  S.run = null;
+  $('stop').disabled = true;
+  $('runTime').disabled = false;
+  if (last) note(`완료 · ${runner.label} · 물리 ${fmt(last.t)} s 를 ${wall.toFixed(1)} s 에 계산 (${fmt(last.steps)} 스텝, 칸 ${fmt(N)})`);
+}
+
+$('buildGrid').onclick = makeGrid;
+$('autoDx').onclick = () => {
+  if (!S.model) return;
+  pushUndo();
+  S.P.dx = autoDx(S.model, S.roles);
+  syncForm();
+  $('gridState').textContent = '다시 만들어야 함';
+};
+$('runQuick').onclick = runQuick;
+$('runTime').onclick = runTime;
+$('stop').onclick = () => { S.run = null; };
+$('undo').onclick = () => {
+  const s = S.undo.pop();
+  if (s) restore(s);
+  $('undo').disabled = !S.undo.length;
+};
+$('field').onchange = () => R.show(S, V, $('field').value);
+$('frame').oninput = () => R.showFrame(S, V, +$('frame').value);
+$('play').onclick = () => R.togglePlay(S, V);
+$('fit').onclick = () => S.model && showModel(true);
+$('shot').onclick = () => download(V.snapshot(2400), 'flood.png');
+$('expCsv').onclick = () => R.exportCsv(S);
+$('expAsc').onclick = () => R.exportAsc(S);
+$('expZone').onclick = () => R.exportZones(S);
+$('expJson').onclick = () => download(URL.createObjectURL(new Blob([JSON.stringify({ file: S.name, roles: Object.fromEntries((S.model?.groups || []).map((g, i) => [g, S.roles[i]])), ...JSON.parse(snapshot()) }, null, 1)], { type: 'application/json' })), 'flood_case.json');
+
+function applyVis() {
+  const vis = { model: 'vModel', voxels: 'vVox', crests: 'vCrest', bed: 'vBed', water: 'vWater' };
+  for (const [g, id] of Object.entries(vis)) V.group(g).visible = $(id).checked;
+}
+for (const id of ['vModel', 'vVox', 'vCrest', 'vBed', 'vWater']) $(id).onchange = applyVis;
+
+function clearResult() {
+  $('summary').innerHTML = '';
+  $('tables').innerHTML = '';
+  $('plots').innerHTML = '';
+  $('resultbar').hidden = true;
+  $('legend').hidden = true;
+  if (S.water) S.water.update(new Float32Array(S.G.nx * S.G.ny), new Float32Array(S.G.nx * S.G.ny), [0, 1]);
+}
+
+$('file').onchange = async (e) => {
+  const fs = [...e.target.files].map((file) => ({ name: file.name, file }));
+  if (!fs.length) return;
+  try {
+    await loadFiles(fs);
+    S.sources = [];
+    S.drains = [];
+    S.probes = [];
+    S.P.dx = autoDx(S.model, S.roles);
+    syncForm();
+    showModel(true);
+    makeGrid();
+  } catch (err) {
+    note('형상 읽기 실패: ' + err.message, true);
+  }
+};
+
+async function loadPreset(id, withCase) {
+  const p = S.presets.find((q) => q.id === id);
+  if (!p) return;
+  note('예제 불러오는 중…');
+  const text = await (await fetch('examples/' + p.file)).text();
+  $('fileUnit').value = p.unit;
+  await loadFiles([{ name: p.file, text }]);
+  if (p.roles) S.model.groups.forEach((g, i) => p.roles[g] && (S.roles[i] = p.roles[g]));
+  S.undo = [];
+  S.sources = [];
+  S.drains = [];
+  S.probes = [];
+  if (withCase) {
+    S.P = { ...DEF, dx: p.dx, overlap: p.overlap, open: p.open, n: p.n, tEnd: p.tEnd, hWet: p.hWet ?? DEF.hWet };
+    S.sources = p.sources.map((s) => ({ id: 's' + S.seq++, T: 60, V: 50, Q: 20, dur: 600, ...s }));
+    S.drains = (p.drains || []).map((d) => ({ id: 'd' + S.seq++, ...d }));
+    S.probes = (p.probes || []).map(([x, y]) => ({ id: 'p' + S.seq++, x, y, t: [], h: [] }));
+  } else S.P.dx = p.dx;
+  syncForm();
+  showModel(true);
+  makeGrid();
+  chat.add('bot', p.name + '\n' + (p.note || ''));
+  note(withCase ? '예제를 불러왔습니다. 빠른 판정 또는 시간 전개 실행을 눌러 주세요.' : '형상만 불러왔습니다.');
+}
+$('loadPreset').onclick = () => loadPreset($('example').value || S.presets[0]?.id, true);
+$('loadGeo').onclick = () => loadPreset($('example').value || S.presets[0]?.id, false);
+
+function setMode(m) {
+  S.mode = m;
+  $('modeOut').classList.toggle('on', m === 'out');
+  $('modeIn').classList.toggle('on', m === 'in');
+  $('outdoorPanel').hidden = m !== 'out';
+  $('indoorPanel').hidden = m !== 'in';
+  $('runQuick').disabled = m !== 'out';
+  $('runTime').disabled = m !== 'out' || !!S.run;
+  $('subtitle').textContent = m === 'out' ? '천수 방정식 · 지형 침수 (Outdoor)' : 'SPH · 실내 침수 (Indoor) — 준비 중';
+  for (const g of ['water', 'voxels', 'crests', 'bed']) V.group(g).visible = m === 'out' && $({ water: 'vWater', voxels: 'vVox', crests: 'vCrest', bed: 'vBed' }[g]).checked;
+}
+$('modeOut').onclick = () => setMode('out');
+$('modeIn').onclick = () => setMode('in');
+
+const chat = {
+  add(role, text, extra) {
+    const m = el('div', 'msg ' + (role === 'user' ? 'user' : 'bot'));
+    if (role !== 'user') m.append(el('span', 'tag', '규칙 기반'));
+    m.append(document.createTextNode(text));
+    if (extra && extra.ops && extra.ops.length) m.append(el('div', 'ops', extra.ops.map((o) => JSON.stringify(o)).join('\n')));
+    if (extra && extra.note) m.append(el('div', 'notetxt', extra.note));
+    $('chatLog').append(m);
+    $('chatLog').scrollTop = $('chatLog').scrollHeight;
+  },
+};
+
+function applyOps(r) {
+  const said = [];
+  let regrid = false;
+  if (r.ops.length) pushUndo();
+  for (const o of r.ops) {
+    if (o.op === 'set') {
+      S.P[o.key] = o.value;
+      if (['dx', 'overlap', 'thin'].includes(o.key)) regrid = true;
+      said.push({ dx: `격자 ${o.value} m`, overlap: `겹침 기준 ${Math.round(o.value * 100)}%`, n: `Manning n ${o.value}`, tEnd: `해석 시간 ${fmt(o.value / 60)}분`, hWet: `침수 판정 수심 ${fmt(o.value * 1000)} mm`, open: o.value ? '바깥 경계 열림' : '바깥 경계 닫힘', thin: `얇은 벽 처리 ${o.value ? '켬' : '끔'}`, device: `계산 장치 ${o.value.toUpperCase()}` }[o.key]);
+    } else if (o.op === 'clear') {
+      S[o.what] = [];
+      said.push(o.what === 'sources' ? '유입 모두 삭제' : '배수구 모두 삭제');
+    } else if (o.op === 'add') {
+      const list = o.what === 'drain' ? S.drains : S.sources;
+      let tgt = o.pos ? null : list[list.length - 1];
+      if (!tgt && !o.pos) {
+        said.push('위치가 없어 적용하지 못했습니다. "화면에서 위치 찍기" 후 다시 말씀해 주시거나 (x, y) m 로 알려 주세요.');
+        continue;
+      }
+      if (!tgt) {
+        addAt(o.what === 'drain' ? 'drain' : 'source', o.pos[0], o.pos[1]);
+        tgt = list[list.length - 1];
+      }
+      if (o.what === 'drain') {
+        tgt.Q = o.Q;
+        said.push(`${tgt.id} 배수 용량 ${fmt(o.Q)} L/s`);
+      } else if (o.mode === 'flow') {
+        Object.assign(tgt, { mode: 'flow', Q: o.Q }, o.dur ? { dur: o.dur } : {});
+        said.push(`${tgt.id}: ${fmt(tgt.Q)} L/s × ${fmt(tgt.dur)} s`);
+      } else {
+        Object.assign(tgt, { mode: 'volume', V: o.V }, o.T != null ? { T: o.T } : {});
+        said.push(`${tgt.id}: 총량 ${fmt(tgt.V)} m³, ${tgt.T === 0 ? '순간 방출' : `${tgt.T ?? 60} s 동안 방출`}`);
+      }
+    }
+  }
+  syncForm();
+  if (regrid && S.model) makeGrid();
+  else refresh();
+  return said;
+}
+
+function send(text) {
+  if (!text.trim()) return;
+  chat.add('user', text);
+  $('chatInput').value = '';
+  const r = parseRule(text);
+  if (r.undo) {
+    $('undo').onclick();
+    chat.add('bot', '되돌렸습니다.');
+    return;
+  }
+  const said = applyOps(r);
+  let reply = said.join('\n');
+  if (r.run === 'quick') { runQuick(); reply += (reply ? '\n' : '') + '빠른 판정을 실행했습니다.'; }
+  else if (r.run === 'time') { runTime(); reply += (reply ? '\n' : '') + '시간 전개를 시작합니다.'; }
+  else if (r.run === 'grid') { makeGrid(); reply += (reply ? '\n' : '') + '격자를 다시 만들었습니다.'; }
+  chat.add('bot', reply || r.notes.join('\n') || '적용할 내용이 없습니다.', { ops: r.ops });
+}
+$('chatForm').onsubmit = (e) => { e.preventDefault(); send($('chatInput').value); };
+$('chatInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send($('chatInput').value); }
+});
+for (const c of CHIPS) {
+  const b = el('button', '', c);
+  b.type = 'button';
+  b.onclick = () => send(c);
+  $('chips').append(b);
+}
+
+syncForm();
+refresh();
+setLegend($('legend'), '', 0, 1, fmt);
+$('legend').hidden = true;
+(async () => {
+  const a = await gpuAvailable();
+  const sw = a && isSoftware(a);
+  $('tools').innerHTML = `계산 <b class="${a && !sw ? 'on' : 'off'}">${!a ? 'CPU 만' : sw ? 'WebGPU (소프트웨어) → CPU' : 'WebGPU'}</b>`;
+  try {
+    S.presets = await (await fetch('examples/presets.json')).json();
+    for (const p of S.presets) $('example').append(new Option(p.name, p.id));
+  } catch (e) {
+    note('예제 목록을 읽지 못했습니다', true);
+  }
+  chat.add('bot', '형상을 올리거나 예제를 고른 뒤, 화면에서 유입 위치를 찍고 "50 m³ 넘쳐", "20 L/s 로 10분 동안" 처럼 말씀해 주세요. 원본 형상은 반투명으로, 계산에 쓰는 복셀은 주황색으로 보입니다.');
+  const q = new URLSearchParams(location.search);
+  if (q.get('example')) {
+    $('example').value = q.get('example');
+    await loadPreset(q.get('example'), true);
+    if (q.get('tEnd')) { S.P.tEnd = +q.get('tEnd'); syncForm(); }
+    if (q.get('device')) { S.P.device = q.get('device'); syncForm(); }
+    if (q.get('run') === 'quick') runQuick();
+    if (q.get('run') === 'time') runTime();
+  }
+})();

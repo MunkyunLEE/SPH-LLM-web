@@ -1,0 +1,13 @@
+import { writeFileSync } from 'node:fs';
+import { Obj } from '../tools/objkit.mjs';
+const o = new Obj();
+o.group('floor');
+o.heightfield(0, 0, 10, 6, 1, 1, () => 0);
+o.group('wall');
+o.box(4.95, 0, 0, 5.05, 5, 3);
+o.box(4.95, 5, 2.1, 5.05, 6, 3);
+o.group('piloti_slab');
+o.box(7, 0, 3, 10, 4, 3.3);
+o.group('column');
+o.box(8.5, 2.75, 0, 9, 3.25, 3);
+writeFileSync(new URL('fixture_room.obj', import.meta.url), o.text());

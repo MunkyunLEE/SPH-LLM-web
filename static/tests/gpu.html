@@ -1,0 +1,53 @@
+<!doctype html><meta charset="utf-8"><title>GPU 시험</title><pre id="out">running</pre>
+<script type="module">
+import { synthGrid, ritter } from './helpers.mjs';
+import { SWECPU } from '../js/swe_cpu.js';
+import { SWEGPU, gpuAvailable } from '../js/swe_gpu.js';
+import { cellsInRadius } from '../js/grid.js';
+const out = [];
+async function runGPU(G, cfg, tEnd) {
+  const s = await SWEGPU.create(G, { ...cfg, tEnd });
+  const t0 = performance.now();
+  while (s.t < tEnd - 1e-4) { await s.advance(256); if (s.dt <= 0) break; }
+  const ms = performance.now() - t0;
+  const r = await s.read(true);
+  const res = { ...r, t: s.t, steps: s.steps, vin: s.vin, ms, info: s.adapterInfo };
+  s.destroy();
+  return res;
+}
+try {
+  const a = await gpuAvailable();
+  out.push({ adapter: a ? (a.info.vendor + ' ' + a.info.architecture) : null });
+  {
+    const nx = 400, G = synthGrid(nx, 3, 0.25, () => 0);
+    const h0 = new Float64Array(nx * 3);
+    for (let j = 0; j < 3; j++) for (let i = 0; i < nx; i++) h0[j * nx + i] = (i + 0.5) * 0.25 < 50 ? 1 : 0;
+    const g = await runGPU(G, { h0, n: 0, cfl: 0.45 }, 4);
+    const c = new SWECPU(G, { h0, n: 0, cfl: 0.45, tEnd: 4 }); c.run(4);
+    let eA = 0, ref = 0, eC = 0;
+    for (let i = 0; i < nx; i++) { const x = (i + 0.5) * 0.25; const ha = ritter(x, 4, 50, 1); eA += Math.abs(g.h[nx + i] - ha); ref += ha; eC += Math.abs(g.h[nx + i] - c.h[nx + i]); }
+    out.push({ name: 'GPU 댐 붕괴 Ritter', relL1_vs_analytic: eA / ref, relL1_vs_cpu: eC / ref, t: g.t, steps: g.steps, cpu_steps: c.steps });
+  }
+  {
+    const G = synthGrid(80, 60, 0.5, (x, y) => 0.02 * x + 0.3 * Math.exp(-((x - 20) ** 2 + (y - 15) ** 2) / 20));
+    for (let j = 10; j < 50; j++) G.crestX[j * 79 + 40] = 0.65;
+    const src = cellsInRadius(G, 30 * 80 + 70, 1);
+    const cfg = { n: 0.02, sources: [{ cells: src }], hydro: [[0, 0.2], [120, 0.2], [121, 0]], drains: [{ cells: [5 * 80 + 5], Q: 0.01 }] };
+    const g = await runGPU(G, cfg, 400);
+    const c = new SWECPU(G, { ...cfg, tEnd: 400 }); c.run(400);
+    let st = 0, eC = 0, sc = 0, inter = 0, uni = 0;
+    for (let k = 0; k < g.h.length; k++) { st += g.h[k] * 0.25; eC += Math.abs(g.h[k] - c.h[k]); sc += c.h[k]; const A = g.h[k] > 0.01, B = c.h[k] > 0.01; if (A && B) inter++; if (A || B) uni++; }
+    const b = c.balance();
+    out.push({ name: 'GPU 문턱+배수구', gpu_vin: g.vin, cpu_vin: b.vin, gpu_stored: st, cpu_stored: b.stored, cpu_drain: b.drain, relL1_vs_cpu: eC / sc, IoU_vs_cpu: inter / uni });
+  }
+  {
+    const n = 128, G = synthGrid(n, n, 1, (x, y) => 0.002 * x + 0.5 * Math.sin(x / 37) * Math.cos(y / 41));
+    const src = cellsInRadius(G, 64 * n + 20, 3);
+    const g = await runGPU(G, { n: 0.035, open: true, sources: [{ cells: src }], hydro: [[0, 20], [600, 20]] }, 600);
+    let wet = 0; for (let k = 0; k < g.h.length; k++) if (g.h[k] > 0.01) wet++;
+    out.push({ name: 'GPU 속도 128x128 1 m, 10분 (소프트웨어 GPU)', ms: g.ms, steps: g.steps, cell_updates_per_s: (n * n * g.steps) / (g.ms / 1000), wet_cells: wet });
+  }
+} catch (e) { out.push({ error: String(e && e.stack || e) }); }
+document.getElementById('out').textContent = JSON.stringify(out, null, 1);
+window.__done = out;
+</script>

@@ -27,6 +27,21 @@
 | 결과 형식 v1 (입자 ID 고정 이력), Rhino 용 npz 묶기 | 됨 |
 | 검증 스크립트 `validation/` (정수압, 3D 댐 붕괴, 원본 DualSPHysics 비교) | 됨 |
 
+## 정적 페이지: Outdoor 천수 침수 + Indoor SPH (`static/`)
+
+설치 없이 브라우저에서 여는 침수 시뮬레이터입니다. 좌측 상단에서 **Outdoor**(천수 방정식, 지형 침수)와 **Indoor**(SPH, 준비 중)를 전환합니다.
+
+```bash
+cd static && python3 -m http.server 8080    # http://localhost:8080
+node static/tests/run.mjs                    # 검증 시험 (Node 18+)
+node static/tools/make_examples.mjs          # 예제 OBJ·presets.json 다시 만들기
+```
+
+- 형상(OBJ/STL) → 지형은 칸별 높이, 구조물은 3D 복셀(겹침 기준), 얇은 벽은 경계면으로 간이화. 원본 형상은 반투명으로 같이 보임
+- 빠른 판정(fill-spill)과 시간 전개(HLL + 정수압 재구성, WebGPU / CPU Worker)
+- 결과: 수심·최대 수심·도달 시간·유속, 시간 재생, 구역·구조물 주변 표, 프로브, CSV·ASC 내보내기
+- 문서: [docs/SWE_ROADMAP.md](docs/SWE_ROADMAP.md), [docs/reports/swe_stage1.md](docs/reports/swe_stage1.md), 화면의 Theory
+
 ## 설치와 실행 (WSL Ubuntu · Mac 공통)
 
 ```bash

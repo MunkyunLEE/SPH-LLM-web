@@ -24,6 +24,14 @@
 - `web/`: `index.html`, `app.js`, `style.css`, `theory.html` (기능을 바꾸면 같이 갱신)
 - `examples/make_examples.py` → `presets.json` 과 예제 형상. 예제를 바꾸면 `tests/test_api.py::test_examples_listed` 갱신
 
+## 정적 페이지 `static/` (Outdoor 천수 + Indoor SPH 한 웹)
+- 빌드 도구 없음. ES 모듈 그대로, three.js 는 `static/core/vendor` (Simweb-Core 에서 복사, 수정 금지)
+- Outdoor: `geom.js` 파서 → `grid.js` 격자·복셀·얇은 벽 crest → `fillspill.js` 빠른 판정 / `swe_cpu.js`(기준, 배정밀도)·`swe_gpu.js`(WGSL) 시간 전개 → `results.js`, `view.js`
+- CPU 와 GPU 수식은 같게 유지. 한쪽을 고치면 `static/tests/gpu.html` 로 GPU 대 CPU 를 다시 맞춰 봄
+- 내부 좌표는 지형 최소점 원점, m 단위. 입출력만 Rhino 월드 mm
+- 시험: `node static/tests/run.mjs`. 예제를 바꾸면 `node static/tools/make_examples.mjs` 결과도 커밋
+- Indoor(SPH WebGPU)는 `docs/INDOOR_ROADMAP.md`, 같은 `index.html` 의 Indoor 모드에 붙임
+
 ## 계산 코어 원칙 (2단계부터)
 - 수식은 DualSPHysics v5.4 기준 (WCSPH, Wendland, δ-SPH, mDBC, Symplectic, shifting). 코드를 옮기지 않고 수식으로 구현. 부득이하게 옮기면 `sphweb/engine/lgpl/` 에 LGPL 표시
 - 커널(Taichi)과 나머지(케이스, 입출력, 서버)를 분리해 백엔드를 바꿀 수 있게 유지
