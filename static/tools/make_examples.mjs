@@ -115,5 +115,48 @@ const presets = [];
   });
 }
 
+{
+  const o = new Obj();
+  const yc = (x) => 180 + 28 * Math.sin(x / 75);
+  const z = (x, y) => {
+    const valley = 2 + 0.008 * x;
+    const side = 36 * (1 - Math.exp(-(((y - 180) / 105) ** 2))) + 6 * Math.sin(x / 47) * Math.sin(y / 39) * (1 - Math.exp(-(((y - 180) / 80) ** 2)));
+    const ch = 3 * Math.exp(-(((y - yc(x)) / 10) ** 4));
+    const u = Math.min(1, Math.max(0, (x - 462) / 38));
+    return valley + side - ch * (1 - u) + 24 * u * u * (3 - 2 * u);
+  };
+  o.group('terrain');
+  o.heightfield(0, 0, 500, 360, 125, 90, z);
+  const bank = z(400, 140);
+  const lake = 2 + 0.008 * 400 + 7;
+  o.group('dam');
+  const g0 = yc(400) - 9, g1 = yc(400) + 9;
+  o.box(396, 40, 0, 404, g0, lake + 5);
+  o.box(396, g1, 0, 404, 320, lake + 5);
+  o.group('spillway');
+  o.box(396, g0, 0, 404, g1, lake);
+  const houses = [[70, 150], [95, 128], [120, 160], [150, 135], [175, 168], [205, 140], [235, 122], [110, 205], [160, 215], [260, 210]];
+  houses.forEach(([x, y], k) => {
+    o.group('house_' + String(k + 1).padStart(2, '0'));
+    const b = z(x, y);
+    o.box(x - 6, y - 5, b - 1, x + 6, y + 5, b + 7);
+  });
+  o.group('levee_left');
+  for (let x = 140; x < 300; x += 8) {
+    const y = yc(x + 4) - 16;
+    o.box(x, y - 0.5, z(x + 4, y) - 0.5, x + 8, y + 0.5, z(x + 4, y) + 1.2);
+  }
+  const off = [418000, 205000, 31000];
+  writeFileSync(new URL('river_reservoir.obj', dir), shifted(o, off));
+  presets.push({
+    id: 'river_reservoir', name: '④ 산지 하천 + 저수지 — 홍수 범람 (500 × 360 m)', file: 'river_reservoir.obj', unit: 'mm',
+    dx: 2, overlap: 0.5, open: true, n: 0.035, tEnd: 2100, hWet: 0.03,
+    lakes: [{ x0: off[0] + 404000, y0: off[1], x1: off[0] + 500000, y1: off[1] + 360000, z: off[2] + lake * 1000 }],
+    sources: [{ x: off[0] + 450000, y: off[1] + yc(450) * 1000, r: 8, mode: 'table', table: [[0, 40], [300, 40], [900, 700], [1500, 700], [2100, 150]] }],
+    drains: [], probes: [[off[0] + 120000, off[1] + 160000], [off[0] + 380000, off[1] + yc(380) * 1000]],
+    note: '양쪽 산 높이 약 35 m 인 계곡. 상류 저수지(초기 수위 = 여수로 마루)에 홍수가 들어와(40 → 700 m³/s) 여수로로 넘치고, 사행 하도를 넘어 범람원 마을(집 10채)과 낮은 제방 쪽으로 퍼지는 과정을 봅니다.',
+  });
+}
+
 writeFileSync(new URL('presets.json', dir), JSON.stringify(presets, null, 1));
 console.log(presets.map((p) => p.id).join(', '));

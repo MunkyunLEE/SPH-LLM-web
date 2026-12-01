@@ -14,6 +14,7 @@ V.start();
 const DEF = { dx: 1, overlap: 0.5, thin: true, open: false, n: 0.03, tEnd: 1800, cfl: 0.4, hWet: 0.01, device: 'auto' };
 const S = { model: null, roles: [], name: '', G: null, P: { ...DEF }, sources: [], drains: [], probes: [], meshes: [], water: null, res: null, run: null, pick: null, undo: [], presets: [], seq: 1, mode: 'out' };
 window.__S = S;
+window.__V = V;
 
 const note = (msg, err) => {
   $('runInfo').textContent = msg;
@@ -161,7 +162,8 @@ function cellsFor(o) {
   const c = cellAt(o);
   return c < 0 ? [] : cellsInRadius(S.G, c, o.r ?? 0);
 }
-const srcVolume = (s) => (s.mode === 'volume' ? s.V : (s.Q * (s.dur || 0)) / 1000);
+const tableVolume = (tb) => tb.reduce((a, p, k) => (k ? a + ((p[1] + tb[k - 1][1]) / 2) * (p[0] - tb[k - 1][0]) : 0), 0);
+const srcVolume = (s) => (s.mode === 'volume' ? s.V : s.mode === 'table' ? tableVolume(s.table || []) : (s.Q * (s.dur || 0)) / 1000);
 const local = (o, zOff = 0) => {
   const x = (o.x - S.org[0]) / 1000;
   const y = (o.y - S.org[1]) / 1000;
@@ -223,10 +225,12 @@ function refresh() {
     mode.onchange = () => { pushUndo(); s.mode = mode.value; refresh(); };
     const wm = el('label', '', '방식');
     wm.append(mode);
+    if (s.mode === 'table') mode.append(new Option('시간-유량표', 'table', false, true));
     const f = s.mode === 'volume'
       ? [wm, numField('총량 m³', s, 'V'), numField('방출 s (0=순간)', s, 'T'), numField('반경 m', s, 'r')]
+      : s.mode === 'table' ? [wm, numField('반경 m', s, 'r')]
       : [wm, numField('유량 L/s', s, 'Q'), numField('지속 s', s, 'dur'), numField('반경 m', s, 'r')];
-    const desc = s.mode === 'volume' ? `${fmt(s.V)} m³ · ${s.T === 0 ? '순간' : (s.T ?? 60) + ' s'}` : `${fmt(s.Q)} L/s × ${fmt(s.dur)} s = ${fmt(srcVolume(s))} m³`;
+    const desc = s.mode === 'volume' ? `${fmt(s.V)} m³ · ${s.T === 0 ? '순간' : (s.T ?? 60) + ' s'}` : s.mode === 'table' ? `시간-유량표 최대 ${fmt(Math.max(...s.table.map((p) => p[1])))} m³/s · ${fmt(srcVolume(s))} m³` : `${fmt(s.Q)} L/s × ${fmt(s.dur)} s = ${fmt(srcVolume(s))} m³`;
     listRow(sl, s, desc, f).onclick = () => { pushUndo(); S.sources.splice(k, 1); refresh(); };
   });
   $('srcCount').textContent = S.sources.length ? `${S.sources.length}개 · 합계 ${fmt(S.sources.reduce((a, s) => a + srcVolume(s), 0))} m³` : '';
@@ -296,6 +300,11 @@ $('gl').addEventListener('pointerup', (e) => {
 });
 
 function hydroOf(s) {
+  if (s.mode === 'table') {
+    const tb = s.table || [];
+    const last = tb.length ? tb[tb.length - 1][0] : 0;
+    return [...tb, [last + 1e-3, 0]];
+  }
   if (s.mode === 'flow') {
     const q = s.Q / 1000;
     return [[0, q], [Math.max(s.dur || 0, 1e-3), q], [Math.max(s.dur || 0, 1e-3) + 1e-3, 0]];
@@ -318,6 +327,16 @@ function solverCfg() {
       h0 = h0 || new Float64Array(N);
       for (const c of cells) h0[c] += s.V / (cells.length * A);
     } else sources.push({ cells, hydro: hydroOf(s) });
+  }
+  for (const L of S.lakes || []) {
+    h0 = h0 || new Float64Array(N);
+    const zl = (L.z - G.org[2]) / 1000;
+    const i0 = Math.max(0, Math.floor((L.x0 - G.org[0]) / 1000 / G.dx)), i1 = Math.min(G.nx - 1, Math.floor((L.x1 - G.org[0]) / 1000 / G.dx));
+    const j0 = Math.max(0, Math.floor((L.y0 - G.org[1]) / 1000 / G.dx)), j1 = Math.min(G.ny - 1, Math.floor((L.y1 - G.org[1]) / 1000 / G.dx));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const c = j * G.nx + i;
+      if (G.bed[c] < zl) h0[c] += zl - G.bed[c];
+    }
   }
   const drains = S.drains.map((d) => ({ cells: cellsFor({ ...d, r: 0 }), Q: d.Q / 1000 })).filter((d) => d.cells.length);
   return { n: S.P.n, cfl: S.P.cfl, open: S.P.open, hWet: S.P.hWet, tEnd: S.P.tEnd, sources, drains, h0, dtMax: 5 };
@@ -475,6 +494,7 @@ async function loadPreset(id, withCase) {
   await loadFiles([{ name: p.file, text }]);
   if (p.roles) S.model.groups.forEach((g, i) => p.roles[g] && (S.roles[i] = p.roles[g]));
   S.undo = [];
+  S.lakes = [];
   S.sources = [];
   S.drains = [];
   S.probes = [];
@@ -483,6 +503,7 @@ async function loadPreset(id, withCase) {
     S.sources = p.sources.map((s) => ({ id: 's' + S.seq++, T: 60, V: 50, Q: 20, dur: 600, ...s }));
     S.drains = (p.drains || []).map((d) => ({ id: 'd' + S.seq++, ...d }));
     S.probes = (p.probes || []).map(([x, y]) => ({ id: 'p' + S.seq++, x, y, t: [], h: [] }));
+    S.lakes = p.lakes || [];
   } else S.P.dx = p.dx;
   syncForm();
   showModel(true);
