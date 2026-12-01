@@ -183,7 +183,7 @@ function fieldData(S, res, f, h) {
   return { surf: h, val: h, title: '' };
 }
 
-function render(S, f, h) {
+function render(S, f, h, fixHi) {
   const res = S.res;
   if (!res || !S.water) return;
   const d = fieldData(S, res, f, h);
@@ -191,7 +191,8 @@ function render(S, f, h) {
   const vals = [];
   for (let c = 0; c < d.val.length; c++) if (d.surf[c] > S.P.hWet * 0.5 && d.val[c] >= 0) vals.push(d.val[c]);
   let hi = 1;
-  if (vals.length) {
+  if (fixHi) hi = fixHi;
+  else if (vals.length) {
     const f32 = Float32Array.from(vals).sort();
     hi = f32[Math.min(f32.length - 1, Math.floor(f32.length * 0.99))] || f32[f32.length - 1] || 1;
   }
@@ -220,7 +221,11 @@ export function showFrame(S, V, i) {
   if (!res || !res.frames[i]) return;
   res.fi = i;
   if (!['h', 'v'].includes($('field').value)) $('field').value = 'h';
-  render(S, 'h', res.frames[i].h);
+  if (!res.fixHi) {
+    const v = Float32Array.from(res.hmax).filter((x) => x > S.P.hWet).sort();
+    res.fixHi = v.length ? v[Math.floor(v.length * 0.99)] || v[v.length - 1] : 1;
+  }
+  render(S, 'h', res.frames[i].h, res.fixHi);
   $('frameLabel').textContent = `${fmt(res.frames[i].t / 60)} 분 (${i + 1}/${res.frames.length})`;
 }
 
