@@ -7,9 +7,15 @@ export function fromQuick(S, r) {
   return { kind: 'quick', h: r.depth, hmax: r.depth, arr: null, vmax: null, frames: [{ t: 0, h: r.depth }], quick: r, fi: 0 };
 }
 
+export function isTimeField(f) {
+  return TIMEF.includes(f);
+}
+
 export function fromTime(S, runner) {
   return { kind: 'time', frames: [], h: null, hmax: null, arr: null, vmax: null, fi: -1, live: true, lastPlot: 0, runner: runner.label };
 }
+
+const TIMEF = ['water', 'h', 'v'];
 
 export function ingest(S, res, st, due) {
   res.h = st.h;
@@ -22,14 +28,15 @@ export function ingest(S, res, st, due) {
   res.vin = st.vin;
   res.steps = st.steps;
   if (due) {
-    res.frames.push({ t: st.t, h: st.h.slice() });
+    res.frames.push({ t: st.t, h: st.h.slice(), hu: st.hu.slice(), hv: st.hv.slice() });
     for (const p of S.probes) if (p.c >= 0) {
       p.t.push(st.t / 60);
       p.h.push(st.h[p.c] * 1000);
     }
   }
+  if (!$('vLive').checked) return;
   const f = $('field').value;
-  render(S, f === 'h' || f === 'v' ? f : 'h', st.h);
+  render(S, TIMEF.includes(f) ? f : 'water', st.h, null, st.hu, st.hv);
   const now = performance.now();
   if (now - res.lastPlot > 800) {
     res.lastPlot = now;
@@ -45,8 +52,7 @@ export function finish(S, res, st) {
   let stored = 0;
   for (let c = 0; c < st.h.length; c++) stored += st.h[c] * A;
   res.stored = stored;
-  show(S, null, 'hmax');
-  $('field').value = 'hmax';
+  show(S, null, $('field').value);
 }
 
 function stats(S, res) {
@@ -123,7 +129,7 @@ export function summary(S, res) {
   } else {
     add('물리 시간', `${fmt(res.t)} s`);
     if (res.wall) add('계산 시간', `${res.wall.toFixed(1)} s`);
-    if (res.v0) add('순간 방출 (초기 물)', `${fmt(res.v0)} m³`);
+    if (res.v0) add('초기 물 (저수지·순간 방출·초기 흐름)', `${fmt(res.v0)} m³`);
     add('유입 누계', `${fmt(res.vin)} m³`);
     if (res.stored != null) add('남은 물', `${fmt(res.stored)} m³`);
     if (s.tlast > 0) add('마지막 새 침수', `${fmt(s.tlast / 60)} 분`);
@@ -183,69 +189,128 @@ function fieldData(S, res, f, h) {
   return { surf: h, val: h, title: '' };
 }
 
-function render(S, f, h, fixHi) {
+function render(S, f, h, fixHi, hu, hv) {
   const res = S.res;
   if (!res || !S.water) return;
-  const d = fieldData(S, res, f, h);
-  if (d.title) d.title += ' · 색 상한 99%';
-  const vals = [];
-  for (let c = 0; c < d.val.length; c++) if (d.surf[c] > S.P.hWet * 0.5 && d.val[c] >= 0) vals.push(d.val[c]);
+  if (hu && S.tr) S.tr.field(h, hu, hv);
+  if (f === 'water') {
+    S.water.update(h, h, [0, 1], Math.min(0.002, S.P.hWet * 0.5), hu, hv, true);
+    $('legend').hidden = true;
+    return;
+  }
+  const d = fieldData(S, { ...res, hu: hu || res.hu, hv: hv || res.hv }, f, h);
+  if (d.title) d.title += fixHi ? ' · 색 범위 고정' : ' · 색 상한 99%';
   let hi = 1;
   if (fixHi) hi = fixHi;
-  else if (vals.length) {
-    const f32 = Float32Array.from(vals).sort();
-    hi = f32[Math.min(f32.length - 1, Math.floor(f32.length * 0.99))] || f32[f32.length - 1] || 1;
+  else {
+    const vals = [];
+    for (let c = 0; c < d.val.length; c++) if (d.surf[c] > S.P.hWet * 0.5 && d.val[c] >= 0) vals.push(d.val[c]);
+    if (vals.length) {
+      const f32 = Float32Array.from(vals).sort();
+      hi = f32[Math.min(f32.length - 1, Math.floor(f32.length * 0.99))] || f32[f32.length - 1] || 1;
+    }
   }
-  S.water.update(d.surf, d.val, [0, hi], Math.min(0.002, S.P.hWet * 0.5));
+  S.water.update(d.surf, d.val, [0, hi], Math.min(0.002, S.P.hWet * 0.5), hu, hv, false);
+  $('legend').hidden = false;
   setLegend($('legend'), d.title, 0, hi, fmt);
+}
+
+function lockHi(S, res) {
+  if (!res.fixHi) {
+    const v = Float32Array.from(res.hmax).filter((x) => x > S.P.hWet).sort();
+    res.fixHi = v.length ? v[Math.floor(v.length * 0.99)] || v[v.length - 1] : 1;
+  }
+  return res.fixHi;
 }
 
 export function show(S, V, f) {
   const res = S.res;
   if (!res) return;
   const fr = res.frames[res.fi] || res.frames[res.frames.length - 1];
-  render(S, f, res.live ? res.h : fr ? fr.h : res.h);
+  if (res.live) render(S, TIMEF.includes(f) ? f : 'water', res.h, null, res.hu, res.hv);
+  else if (TIMEF.includes(f) && fr) render(S, f, fr.h, f === 'h' ? lockHi(S, res) : null, fr.hu, fr.hv);
+  else render(S, f, fr ? fr.h : res.h, null, fr && fr.hu, fr && fr.hv);
   if (!res.live) {
     summary(S, res);
     plots(S);
-    const bar = $('resultbar');
-    bar.hidden = res.frames.length < 2;
+    $('resultbar').hidden = res.frames.length < 2;
     $('frame').max = Math.max(0, res.frames.length - 1);
     $('frame').value = res.fi;
     $('frameLabel').textContent = fr ? `${fmt(fr.t / 60)} 분 (${res.fi + 1}/${res.frames.length})` : '';
   }
 }
 
+export function showAt(S, tp) {
+  const res = S.res;
+  const F = res.frames;
+  if (!F.length) return;
+  let k = 0;
+  let lo = 0, hi = F.length - 1;
+  if (tp <= F[0].t) k = 0;
+  else if (tp >= F[hi].t) k = hi;
+  else {
+    while (hi - lo > 1) {
+      const m = (lo + hi) >> 1;
+      if (F[m].t <= tp) lo = m; else hi = m;
+    }
+    k = lo;
+  }
+  const a = F[k], b = F[Math.min(k + 1, F.length - 1)];
+  const w = b.t > a.t ? Math.min(1, Math.max(0, (tp - a.t) / (b.t - a.t))) : 0;
+  const N = a.h.length;
+  if (!res.buf || res.buf[0].length !== N) res.buf = [new Float32Array(N), new Float32Array(N), new Float32Array(N)];
+  const [H, U, Vv] = res.buf;
+  const hasV = a.hu && b.hu;
+  for (let c = 0; c < N; c++) {
+    H[c] = a.h[c] + (b.h[c] - a.h[c]) * w;
+    if (hasV) {
+      U[c] = a.hu[c] + (b.hu[c] - a.hu[c]) * w;
+      Vv[c] = a.hv[c] + (b.hv[c] - a.hv[c]) * w;
+    }
+  }
+  res.fi = k;
+  let f = $('field').value;
+  if (!TIMEF.includes(f)) {
+    f = 'water';
+    $('field').value = f;
+  }
+  render(S, f, H, f === 'h' ? lockHi(S, res) : null, hasV ? U : null, hasV ? Vv : null);
+  $('frame').value = k;
+  $('frameLabel').textContent = `${fmt(tp / 60)} 분 (${k + 1}/${F.length})`;
+  res.tp = tp;
+}
+
 export function showFrame(S, V, i) {
   const res = S.res;
   if (!res || !res.frames[i]) return;
-  res.fi = i;
-  if (!['h', 'v'].includes($('field').value)) $('field').value = 'h';
-  if (!res.fixHi) {
-    const v = Float32Array.from(res.hmax).filter((x) => x > S.P.hWet).sort();
-    res.fixHi = v.length ? v[Math.floor(v.length * 0.99)] || v[v.length - 1] : 1;
-  }
-  render(S, 'h', res.frames[i].h, res.fixHi);
-  $('frameLabel').textContent = `${fmt(res.frames[i].t / 60)} 분 (${i + 1}/${res.frames.length})`;
+  showAt(S, res.frames[i].t);
 }
 
 let playing = null;
 export function togglePlay(S, V) {
   if (playing) {
-    clearInterval(playing);
+    cancelAnimationFrame(playing.raf);
     playing = null;
     $('play').textContent = '▶';
     return;
   }
+  const res = S.res;
+  if (!res || res.live || res.frames.length < 2) return;
+  const F = res.frames;
+  const t0 = F[0].t, t1 = F[F.length - 1].t;
+  let tp = res.tp ?? F[res.fi].t;
+  if (tp >= t1 - 1e-6) tp = t0;
+  let last = performance.now();
   $('play').textContent = '⏸';
-  playing = setInterval(() => {
-    const res = S.res;
-    if (!res || res.live) return;
-    let i = res.fi + 1;
-    if (i >= res.frames.length) i = 0;
-    $('frame').value = i;
-    showFrame(S, V, i);
-  }, 120);
+  const tick = (now) => {
+    const sp = +$('speed').value || (t1 - t0) / 20;
+    tp += ((now - last) / 1000) * sp;
+    last = now;
+    if (tp > t1) tp = t0;
+    showAt(S, tp);
+    playing.raf = requestAnimationFrame(tick);
+  };
+  playing = { raf: requestAnimationFrame(tick) };
 }
 
 export function plots(S) {

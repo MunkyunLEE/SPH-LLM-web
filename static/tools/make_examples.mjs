@@ -150,11 +150,12 @@ const presets = [];
   writeFileSync(new URL('river_reservoir.obj', dir), shifted(o, off));
   presets.push({
     id: 'river_reservoir', name: '④ 산지 하천 + 저수지 — 홍수 범람 (500 × 360 m)', file: 'river_reservoir.obj', unit: 'mm',
-    dx: 2, overlap: 0.5, open: true, n: 0.035, tEnd: 2100, hWet: 0.03,
+    dx: 2, overlap: 0.5, open: true, n: 0.035, tEnd: 2100, hWet: 0.03, order: 2, spin: 600, tint: 'mud',
+    bc: { W: 'open', E: 'wall', S: 'wall', N: 'wall' },
     lakes: [{ x0: off[0] + 404000, y0: off[1], x1: off[0] + 500000, y1: off[1] + 360000, z: off[2] + lake * 1000 }],
-    sources: [{ x: off[0] + 450000, y: off[1] + yc(450) * 1000, r: 8, mode: 'table', table: [[0, 40], [300, 40], [900, 700], [1500, 700], [2100, 150]] }],
+    sources: [{ line: [[off[0] + 455000, off[1] + (yc(455) - 45) * 1000], [off[0] + 455000, off[1] + (yc(455) + 45) * 1000]], depthRef: 4, mode: 'table', table: [[0, 40], [300, 40], [900, 700], [1500, 700], [2100, 150]] }],
     drains: [], probes: [[off[0] + 120000, off[1] + 160000], [off[0] + 380000, off[1] + yc(380) * 1000]],
-    note: '양쪽 산 높이 약 35 m 인 계곡. 상류 저수지(초기 수위 = 여수로 마루)에 홍수가 들어와(40 → 700 m³/s) 여수로로 넘치고, 사행 하도를 넘어 범람원 마을(집 10채)과 낮은 제방 쪽으로 퍼지는 과정을 봅니다.',
+    note: '양쪽 산 높이 약 35 m 인 계곡. 평상시 유량(40 m³/s)으로 10분간 강을 먼저 흐르게 한 뒤, 상류 단면으로 홍수(최대 700 m³/s)가 들어와 저수지 여수로를 넘치고, 사행 하도를 넘어 범람원 마을(집 10채)과 낮은 제방 쪽으로 퍼지는 과정을 봅니다. 하류(서쪽) 경계만 열림입니다.',
   });
 }
 

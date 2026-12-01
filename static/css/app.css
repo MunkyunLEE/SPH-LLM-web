@@ -20,3 +20,7 @@ button.armed{border-color:var(--warn);color:var(--warn)}
 .bar{height:4px;background:var(--panel2);border-radius:2px;overflow:hidden;margin-top:6px}
 .bar i{display:block;height:100%;background:var(--accent);width:0}
 button:disabled{opacity:.45;cursor:default}
+.row.four{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.row.four select{padding:4px 3px;font-size:11px}
+#viewbar select{width:auto;padding:3px 6px;font-size:11px}
+#resultbar select{width:auto}

@@ -1,6 +1,10 @@
 import { WALL, NOCREST } from './grid.js';
 
 export const G_ACC = 9.81;
+export const MAXSRC = 8;
+export const HDRY = 1e-3;
+export const SIDES = ['W', 'E', 'S', 'N'];
+const BCT = { wall: 0, open: 1, level: 2 };
 
 export function hydroAt(tab, t) {
   if (!tab.length) return 0;
@@ -13,7 +17,15 @@ export function hydroAt(tab, t) {
   return 0;
 }
 
-export const MAXSRC = 8;
+export function bcOf(cfg) {
+  const d = cfg.open ? 'open' : 'wall';
+  const out = {};
+  for (const s of SIDES) {
+    const b = (cfg.bc && cfg.bc[s]) || { type: d };
+    out[s] = { t: BCT[b.type] ?? 0, z: b.z ?? 0 };
+  }
+  return out;
+}
 
 export function prepare(G, cfg) {
   const N = G.nx * G.ny;
@@ -23,45 +35,50 @@ export function prepare(G, cfg) {
   const list = (cfg.sources || []).slice(0, MAXSRC);
   const tabs = list.map((s) => (s.hydro || cfg.hydro || []).slice().sort((a, b) => a[0] - b[0]));
   list.forEach((s, k) => {
-    const w = 1 / (s.cells.length * A);
-    for (const c of s.cells) {
-      src[c] = w;
+    const w = s.weights || s.cells.map(() => 1);
+    const sw = w.reduce((a, b) => a + b, 0) || 1;
+    s.cells.forEach((c, q) => {
+      src[c] = w[q] / (sw * A);
       sid[c] = k;
-    }
+    });
   });
   const drain = new Float32Array(N);
   for (const d of cfg.drains || []) for (const c of d.cells) drain[c] += d.Q / d.cells.length;
-  return { src, sid, drain, tabs };
+  return { src, sid, drain, tabs, bc: bcOf(cfg) };
 }
+
+const minmod = (a, b) => (a * b <= 0 ? 0 : Math.abs(a) < Math.abs(b) ? a : b);
 
 export class SWECPU {
   constructor(G, cfg) {
     this.G = G;
-    this.cfg = { n: 0.03, cfl: 0.4, open: false, hWet: 0.01, tEnd: 600, ...cfg };
+    this.cfg = { n: 0.03, cfl: 0.4, open: false, hWet: 0.01, tEnd: 600, order: 1, dtMax: 5, ...cfg };
     const N = G.nx * G.ny;
+    this.N = N;
     this.h = new Float64Array(N);
     this.hu = new Float64Array(N);
     this.hv = new Float64Array(N);
     if (cfg.h0) this.h.set(cfg.h0);
+    if (cfg.hu0) this.hu.set(cfg.hu0);
+    if (cfg.hv0) this.hv.set(cfg.hv0);
     this.hmax = new Float32Array(N);
     this.arr = new Float32Array(N).fill(-1);
     this.vmax = new Float32Array(N);
     const p = prepare(G, this.cfg);
-    this.src = p.src;
-    this.sid = p.sid;
-    this.drain = p.drain;
-    this.tabs = p.tabs;
+    Object.assign(this, { src: p.src, sid: p.sid, drain: p.drain, tabs: p.tabs, bc: p.bc });
     this.t = 0;
     this.steps = 0;
     this.vin = 0;
     this.vdrain = 0;
     this.vbound = 0;
     this.v0 = this.stored();
-    const nfx = (G.nx + 1) * G.ny;
-    const nfy = G.nx * (G.ny + 1);
-    this.fx = new Float64Array(nfx * 5);
-    this.fy = new Float64Array(nfy * 5);
-    this.dt = this.cfg.cfl * G.dx / Math.max(this.waveSpeed(), Math.sqrt(G_ACC * 0.05));
+    this.fx = new Float64Array((G.nx + 1) * G.ny * 5);
+    this.fy = new Float64Array(G.nx * (G.ny + 1) * 5);
+    this.sx = new Float64Array(N * 4);
+    this.sy = new Float64Array(N * 4);
+    this.r = [new Float64Array(N), new Float64Array(N), new Float64Array(N)];
+    if (this.cfg.order === 2) this.u1 = [new Float64Array(N), new Float64Array(N), new Float64Array(N)];
+    this.dt = Math.min(this.cfg.cfl * G.dx / Math.max(this.waveSpeed(), Math.sqrt(G_ACC * 0.05)), this.cfg.dtMax);
     this.trackMax();
   }
 
@@ -75,9 +92,7 @@ export class SWECPU {
     let m = 0;
     const { h, hu, hv } = this;
     for (let c = 0; c < h.length; c++) if (h[c] > 1e-6) {
-      const u = Math.abs(hu[c] / h[c]);
-      const v = Math.abs(hv[c] / h[c]);
-      m = Math.max(m, Math.max(u, v) + Math.sqrt(G_ACC * h[c]));
+      m = Math.max(m, Math.max(Math.abs(hu[c]), Math.abs(hv[c])) / h[c] + Math.sqrt(G_ACC * h[c]));
     }
     return m;
   }
@@ -87,8 +102,8 @@ export class SWECPU {
     const hw = this.cfg.hWet;
     for (let c = 0; c < h.length; c++) {
       if (h[c] > hmax[c]) hmax[c] = h[c];
-      if (arr[c] < 0 && h[c] > hw) arr[c] = this.t;
       if (h[c] > hw) {
+        if (arr[c] < 0) arr[c] = this.t;
         const s = Math.hypot(hu[c], hv[c]) / h[c];
         if (s > vmax[c]) vmax[c] = s;
       }
@@ -122,28 +137,83 @@ export class SWECPU {
     out[o + 2] = (sr * fl2 - sl * fr2 + sl * sr * (b * vr - a * vl)) * d;
   }
 
-  step() {
-    const G = this.G;
-    const { nx, ny, dx, bed, crestX, crestY } = G;
-    const { h, hu, hv, fx, fy } = this;
-    const open = this.cfg.open;
-    const dt = this.dt;
-    const vel = (c, n) => (h[c] > 1e-6 ? n[c] / h[c] : 0);
+  slopes(h, hu, hv) {
+    const { nx, ny, bed, crestX, crestY } = this.G;
+    const { sx, sy } = this;
+    sx.fill(0);
+    sy.fill(0);
+    if (this.cfg.order !== 2) return;
+    const ok = (c) => h[c] > HDRY && bed[c] < WALL * 0.5;
+    const vel = (c, m) => m[c] / h[c];
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const c = j * nx + i;
+      if (!ok(c)) continue;
+      const e = h[c] + bed[c];
+      const u = vel(c, hu), v = vel(c, hv);
+      if (i > 0 && i + 1 < nx && ok(c - 1) && ok(c + 1) && crestX[j * (nx - 1) + i - 1] <= NOCREST && crestX[j * (nx - 1) + i] <= NOCREST) {
+        let sh = minmod(h[c] - h[c - 1], h[c + 1] - h[c]);
+        const se = minmod(e - h[c - 1] - bed[c - 1], h[c + 1] + bed[c + 1] - e);
+        if (h[c] - 0.5 * Math.abs(sh) < 0) sh = 0;
+        sx[4 * c] = sh;
+        sx[4 * c + 1] = se;
+        sx[4 * c + 2] = minmod(u - vel(c - 1, hu), vel(c + 1, hu) - u);
+        sx[4 * c + 3] = minmod(v - vel(c - 1, hv), vel(c + 1, hv) - v);
+      }
+      if (j > 0 && j + 1 < ny && ok(c - nx) && ok(c + nx) && crestY[(j - 1) * nx + i] <= NOCREST && crestY[j * nx + i] <= NOCREST) {
+        let sh = minmod(h[c] - h[c - nx], h[c + nx] - h[c]);
+        const se = minmod(e - h[c - nx] - bed[c - nx], h[c + nx] + bed[c + nx] - e);
+        if (h[c] - 0.5 * Math.abs(sh) < 0) sh = 0;
+        sy[4 * c] = sh;
+        sy[4 * c + 1] = se;
+        sy[4 * c + 2] = minmod(u - vel(c - nx, hu), vel(c + nx, hu) - u);
+        sy[4 * c + 3] = minmod(v - vel(c - nx, hv), vel(c + nx, hv) - v);
+      }
+    }
+  }
+
+  rec(c, s, side, h, hu, hv) {
+    const { bed } = this.G;
+    const k = 0.5 * side;
+    const hh = h[c] + k * s[4 * c];
+    const e = h[c] + bed[c] + k * s[4 * c + 1];
+    const u = (h[c] > 1e-6 ? hu[c] / h[c] : 0) + k * s[4 * c + 2];
+    const v = (h[c] > 1e-6 ? hv[c] / h[c] : 0) + k * s[4 * c + 3];
+    return [hh, u, v, e - hh];
+  }
+
+  ghost(side, c, h, hu, hv) {
+    const b = this.bc[side];
+    const bed = this.G.bed[c];
+    const u = h[c] > 1e-6 ? hu[c] / h[c] : 0;
+    const v = h[c] > 1e-6 ? hv[c] / h[c] : 0;
+    if (b.t === 0) return [0, 0, 0, WALL];
+    if (b.t === 1) return [h[c], u, v, bed];
+    return [Math.max(0, b.z - bed), u, v, bed];
+  }
+
+  residual(h, hu, hv, R) {
+    const { nx, ny, dx, bed, crestX, crestY } = this.G;
+    const { fx, fy, sx, sy } = this;
+    this.slopes(h, hu, hv);
+    let vb = 0;
     for (let j = 0; j < ny; j++) for (let i = 0; i <= nx; i++) {
       const f = (j * (nx + 1) + i) * 5;
       const L = j * nx + i - 1;
-      const R = j * nx + i;
+      const Rc = j * nx + i;
       if (i === 0 || i === nx) {
-        const c = i === 0 ? R : L;
-        if (h[c] <= 1e-9 && !open) { fx.fill(0, f, f + 5); continue; }
-        const u = vel(c, hu), v = vel(c, hv);
-        if (open) this.face(h[c], u, v, bed[c], h[c], u, v, bed[c], NOCREST, fx, f);
-        else if (i === 0) this.face(0, 0, 0, WALL, h[c], u, v, bed[c], NOCREST, fx, f);
-        else this.face(h[c], u, v, bed[c], 0, 0, 0, WALL, NOCREST, fx, f);
+        const c = i === 0 ? Rc : L;
+        const g = this.ghost(i === 0 ? 'W' : 'E', c, h, hu, hv);
+        const q = this.rec(c, sx, i === 0 ? -1 : 1, h, hu, hv);
+        if (q[0] <= 1e-9 && g[0] <= 1e-9) { fx.fill(0, f, f + 5); continue; }
+        if (i === 0) this.face(g[0], g[1], g[2], g[3], q[0], q[1], q[2], q[3], NOCREST, fx, f);
+        else this.face(q[0], q[1], q[2], q[3], g[0], g[1], g[2], g[3], NOCREST, fx, f);
+        vb += i === 0 ? -fx[f] : fx[f];
         continue;
       }
-      if (h[L] <= 1e-9 && h[R] <= 1e-9) { fx.fill(0, f, f + 5); continue; }
-      this.face(h[L], vel(L, hu), vel(L, hv), bed[L], h[R], vel(R, hu), vel(R, hv), bed[R], crestX[j * (nx - 1) + i - 1], fx, f);
+      if (h[L] <= 1e-9 && h[Rc] <= 1e-9) { fx.fill(0, f, f + 5); continue; }
+      const a = this.rec(L, sx, 1, h, hu, hv);
+      const b = this.rec(Rc, sx, -1, h, hu, hv);
+      this.face(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], crestX[j * (nx - 1) + i - 1], fx, f);
     }
     for (let j = 0; j <= ny; j++) for (let i = 0; i < nx; i++) {
       const f = (j * nx + i) * 5;
@@ -151,42 +221,85 @@ export class SWECPU {
       const T = j * nx + i;
       if (j === 0 || j === ny) {
         const c = j === 0 ? T : B;
-        if (h[c] <= 1e-9 && !open) { fy.fill(0, f, f + 5); continue; }
-        const u = vel(c, hu), v = vel(c, hv);
-        if (open) this.face(h[c], v, u, bed[c], h[c], v, u, bed[c], NOCREST, fy, f);
-        else if (j === 0) this.face(0, 0, 0, WALL, h[c], v, u, bed[c], NOCREST, fy, f);
-        else this.face(h[c], v, u, bed[c], 0, 0, 0, WALL, NOCREST, fy, f);
+        const g = this.ghost(j === 0 ? 'S' : 'N', c, h, hu, hv);
+        const q = this.rec(c, sy, j === 0 ? -1 : 1, h, hu, hv);
+        if (q[0] <= 1e-9 && g[0] <= 1e-9) { fy.fill(0, f, f + 5); continue; }
+        if (j === 0) this.face(g[0], g[2], g[1], g[3], q[0], q[2], q[1], q[3], NOCREST, fy, f);
+        else this.face(q[0], q[2], q[1], q[3], g[0], g[2], g[1], g[3], NOCREST, fy, f);
+        vb += j === 0 ? -fy[f] : fy[f];
         continue;
       }
       if (h[B] <= 1e-9 && h[T] <= 1e-9) { fy.fill(0, f, f + 5); continue; }
-      this.face(h[B], vel(B, hv), vel(B, hu), bed[B], h[T], vel(T, hv), vel(T, hu), bed[T], crestY[(j - 1) * nx + i], fy, f);
+      const a = this.rec(B, sy, 1, h, hu, hv);
+      const b = this.rec(T, sy, -1, h, hu, hv);
+      this.face(a[0], a[2], a[1], a[3], b[0], b[2], b[1], b[3], crestY[(j - 1) * nx + i], fy, f);
     }
-    const k = dt / dx;
+    const k = 1 / dx;
     const g = G_ACC;
-    const n2 = this.cfg.n * this.cfg.n;
-    const qs = this.tabs.map((tb) => hydroAt(tb, this.t));
-    const A = dx * dx;
-    let vb = 0;
-    if (open) {
-      for (let j = 0; j < ny; j++) vb += fx[(j * (nx + 1) + nx) * 5] - fx[(j * (nx + 1)) * 5];
-      for (let i = 0; i < nx; i++) vb += fy[(ny * nx + i) * 5] - fy[i * 5];
-      this.vbound += vb * dx * dt;
-    }
-    let smax = 0;
+    const o2 = this.cfg.order === 2;
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const c = j * nx + i;
       const fw = (j * (nx + 1) + i) * 5;
       const fe = fw + 5;
       const fs = (j * nx + i) * 5;
       const fn = fs + nx * 5;
-      let H = h[c] - k * (fx[fe] - fx[fw] + fy[fn] - fy[fs]);
-      let HU = hu[c] - k * (fx[fe + 1] + fx[fe + 3] - fx[fw + 1] - fx[fw + 4] + fy[fn + 2] - fy[fs + 2]);
-      let HV = hv[c] - k * (fx[fe + 2] - fx[fw + 2] + fy[fn + 1] + fy[fn + 3] - fy[fs + 1] - fy[fs + 4]);
+      R[0][c] = -k * (fx[fe] - fx[fw] + fy[fn] - fy[fs]);
+      let Sx = 0, Sy = 0;
+      if (o2 && h[c] > HDRY) {
+        const e = h[c] + bed[c];
+        const hW = h[c] - 0.5 * sx[4 * c], hE = h[c] + 0.5 * sx[4 * c];
+        Sx = 0.5 * g * (hW + hE) * ((e - 0.5 * sx[4 * c + 1] - hW) - (e + 0.5 * sx[4 * c + 1] - hE));
+        const hS = h[c] - 0.5 * sy[4 * c], hN = h[c] + 0.5 * sy[4 * c];
+        Sy = 0.5 * g * (hS + hN) * ((e - 0.5 * sy[4 * c + 1] - hS) - (e + 0.5 * sy[4 * c + 1] - hN));
+      }
+      R[1][c] = -k * (fx[fe + 1] + fx[fe + 3] - fx[fw + 1] - fx[fw + 4] - Sx + fy[fn + 2] - fy[fs + 2]);
+      R[2][c] = -k * (fx[fe + 2] - fx[fw + 2] + fy[fn + 1] + fy[fn + 3] - fy[fs + 1] - fy[fs + 4] - Sy);
+    }
+    return vb * dx;
+  }
+
+  step() {
+    const { dx } = this.G;
+    const { h, hu, hv, r } = this;
+    const dt = this.dt;
+    const N = this.N;
+    if (this.cfg.order === 2) {
+      const [a, b, d] = this.u1;
+      const q1 = this.residual(h, hu, hv, r);
+      for (let c = 0; c < N; c++) {
+        a[c] = h[c] + dt * r[0][c];
+        b[c] = hu[c] + dt * r[1][c];
+        d[c] = hv[c] + dt * r[2][c];
+        if (a[c] <= 1e-6) { a[c] = Math.max(a[c], 0); b[c] = 0; d[c] = 0; }
+      }
+      const q2 = this.residual(a, b, d, r);
+      for (let c = 0; c < N; c++) {
+        h[c] = 0.5 * (h[c] + a[c] + dt * r[0][c]);
+        hu[c] = 0.5 * (hu[c] + b[c] + dt * r[1][c]);
+        hv[c] = 0.5 * (hv[c] + d[c] + dt * r[2][c]);
+      }
+      this.vbound += 0.5 * (q1 + q2) * dt;
+    } else {
+      const q1 = this.residual(h, hu, hv, r);
+      for (let c = 0; c < N; c++) {
+        h[c] += dt * r[0][c];
+        hu[c] += dt * r[1][c];
+        hv[c] += dt * r[2][c];
+      }
+      this.vbound += q1 * dt;
+    }
+    const g = G_ACC;
+    const n2 = this.cfg.n * this.cfg.n;
+    const qs = this.tabs.map((tb) => hydroAt(tb, this.t));
+    const A = dx * dx;
+    let smax = 0;
+    for (let c = 0; c < N; c++) {
+      let H = h[c], HU = hu[c], HV = hv[c];
       if (this.src[c] > 0) H += qs[this.sid[c]] * this.src[c] * dt;
       if (this.drain[c] > 0 && H > 0) {
-        const r = Math.min(H, (this.drain[c] * dt) / A);
-        H -= r;
-        this.vdrain += r * A;
+        const rr = Math.min(H, (this.drain[c] * dt) / A);
+        H -= rr;
+        this.vdrain += rr * A;
       }
       if (H <= 1e-6) {
         H = Math.max(H, 0);
@@ -207,7 +320,7 @@ export class SWECPU {
     this.t += dt;
     this.steps++;
     this.trackMax();
-    this.dt = Math.min(this.cfg.cfl * dx / Math.max(smax, 1e-6), this.cfg.dtMax || 5);
+    this.dt = Math.min(this.cfg.cfl * dx / Math.max(smax, 1e-6), this.cfg.dtMax);
     if (this.t + this.dt > this.cfg.tEnd) this.dt = Math.max(this.cfg.tEnd - this.t, 1e-9);
     return dt;
   }

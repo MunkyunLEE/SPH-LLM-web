@@ -41,6 +41,29 @@ try {
     out.push({ name: 'GPU 문턱+배수구', gpu_vin: g.vin, cpu_vin: b.vin, gpu_stored: st, cpu_stored: b.stored, cpu_drain: b.drain, relL1_vs_cpu: eC / sc, IoU_vs_cpu: inter / uni });
   }
   {
+    const nx = 400, G = synthGrid(nx, 3, 0.25, () => 0);
+    const h0 = new Float64Array(nx * 3);
+    for (let j = 0; j < 3; j++) for (let i = 0; i < nx; i++) h0[j * nx + i] = (i + 0.5) * 0.25 < 50 ? 1 : 0.1;
+    const g = await runGPU(G, { h0, n: 0, cfl: 0.4, order: 2 }, 4);
+    const c = new SWECPU(G, { h0, n: 0, cfl: 0.4, tEnd: 4, order: 2 }); c.run(4);
+    let eC = 0, ref = 0;
+    for (let i = 0; i < nx; i++) { eC += Math.abs(g.h[nx + i] - c.h[nx + i]); ref += c.h[nx + i]; }
+    out.push({ name: 'GPU 2차 댐 붕괴 Stoker', relL1_vs_cpu: eC / ref, steps: g.steps, cpu_steps: c.steps });
+  }
+  {
+    const nx = 200, ny = 6, S0 = 0.002, n = 0.03, Q = 6;
+    const G = synthGrid(nx, ny, 1, (x) => 2 - S0 * x);
+    const line = []; for (let j = 0; j < ny; j++) line.push(j * nx);
+    const hn = Math.pow((n * Q) / (ny * Math.sqrt(S0)), 3 / 5);
+    const cfg = { n, order: 2, bc: { W: { type: 'wall' }, E: { type: 'level', z: G.bed[nx - 1] + hn }, S: { type: 'wall' }, N: { type: 'wall' } }, sources: [{ cells: line, hydro: [[0, Q], [1e6, Q]] }] };
+    const g = await runGPU(G, cfg, 1500);
+    const c = new SWECPU(G, { ...cfg, tEnd: 1500 }); c.run(1500);
+    let eC = 0, ref = 0, hm = 0, k = 0;
+    for (let q = 0; q < g.h.length; q++) { eC += Math.abs(g.h[q] - c.h[q]); ref += c.h[q]; }
+    for (let j = 0; j < ny; j++) for (let i = 60; i < 140; i++) { hm += g.h[j * nx + i]; k++; }
+    out.push({ name: 'GPU 2차 등류 (단면 유입 + 하류 수위)', relL1_vs_cpu: eC / ref, hn, gpu_h: hm / k });
+  }
+  {
     const n = 128, G = synthGrid(n, n, 1, (x, y) => 0.002 * x + 0.5 * Math.sin(x / 37) * Math.cos(y / 41));
     const src = cellsInRadius(G, 64 * n + 20, 3);
     const g = await runGPU(G, { n: 0.035, open: true, sources: [{ cells: src }], hydro: [[0, 20], [600, 20]] }, 600);

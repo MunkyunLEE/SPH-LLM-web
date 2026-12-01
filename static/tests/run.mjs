@@ -23,13 +23,13 @@ const here = new URL('.', import.meta.url).pathname;
   check('정지 수면 (울퉁불퉁 바닥 + 섬)', um < 1e-8 && dh < 1e-9, { 최대유속_m_s: um, 최대수심변화_m: dh, steps: s.steps });
 }
 
-function dam(hr, nx, tEnd) {
+function dam(hr, nx, tEnd, order = 1) {
   const L = 100;
   const dx = L / nx;
   const G = synthGrid(nx, 3, dx, () => 0);
   const h0 = new Float64Array(nx * 3);
   for (let j = 0; j < 3; j++) for (let i = 0; i < nx; i++) h0[j * nx + i] = (i + 0.5) * dx < 50 ? 1 : hr;
-  const s = new SWECPU(G, { h0, n: 0, tEnd, cfl: 0.45 });
+  const s = new SWECPU(G, { h0, n: 0, tEnd, cfl: order === 2 ? 0.4 : 0.45, order });
   s.run(tEnd);
   let e = 0;
   let ref = 0;
@@ -58,6 +58,60 @@ for (const nx of [200, 400]) {
   const r = dam(0.1, nx, 4);
   curves['stoker_' + nx] = r.prof;
   check(`댐 붕괴 젖은 바닥 Stoker (hr=0.1, ${nx}칸, t=4 s)`, r.err < 0.2, { 상대L1오차: +r.err.toFixed(4), 정합성: +(1 - r.err).toFixed(3) });
+}
+
+for (const nx of [200, 400]) {
+  const r1 = dam(0, nx, 4, 1);
+  const r2 = dam(0, nx, 4, 2);
+  curves['ritter2_' + nx] = r2.prof;
+  check(`2차 정확도 Ritter (${nx}칸)`, r2.err < r1.err && r2.err < 0.2, { 오차_1차: +r1.err.toFixed(4), 오차_2차: +r2.err.toFixed(4), 선단_1차_m: +r1.front.toFixed(2), 선단_2차_m: +r2.front.toFixed(2) });
+}
+for (const nx of [200, 400]) {
+  const r1 = dam(0.1, nx, 4, 1);
+  const r2 = dam(0.1, nx, 4, 2);
+  curves['stoker2_' + nx] = r2.prof;
+  check(`2차 정확도 Stoker (${nx}칸)`, r2.err < r1.err && r2.err < 0.2, { 오차_1차: +r1.err.toFixed(4), 오차_2차: +r2.err.toFixed(4) });
+}
+
+{
+  const G = synthGrid(60, 40, 1, (x, y) => 0.5 + 0.4 * Math.sin(x / 4) * Math.cos(y / 5) + (Math.hypot(x - 30, y - 20) < 5 ? 0.8 : 0));
+  const h0 = new Float64Array(G.nx * G.ny);
+  for (let c = 0; c < h0.length; c++) h0[c] = Math.max(0, 1 - G.bed[c]);
+  const s = new SWECPU(G, { h0, n: 0.03, tEnd: 60, order: 2 });
+  s.run(60);
+  let um = 0, dh = 0;
+  for (let c = 0; c < h0.length; c++) {
+    if (s.h[c] > 1e-6) um = Math.max(um, Math.hypot(s.hu[c], s.hv[c]) / s.h[c]);
+    dh = Math.max(dh, Math.abs(s.h[c] - h0[c]));
+  }
+  check('2차 정확도 정지 수면', um < 1e-8 && dh < 1e-9, { 최대유속_m_s: um, 최대수심변화_m: dh });
+}
+
+{
+  const nx = 200, ny = 6, dx = 1, S0 = 0.002, n = 0.03, Q = 6, B = ny * dx;
+  const G = synthGrid(nx, ny, dx, (x) => 2 - S0 * x);
+  const line = [];
+  for (let j = 0; j < ny; j++) line.push(j * nx);
+  const hn = Math.pow((n * Q) / (B * Math.sqrt(S0)), 3 / 5);
+  const zOut = G.bed[nx - 1] + hn;
+  const s = new SWECPU(G, { n, order: 2, tEnd: 3000, bc: { W: { type: 'wall' }, E: { type: 'level', z: zOut }, S: { type: 'wall' }, N: { type: 'wall' } }, sources: [{ cells: line, hydro: [[0, Q], [1e6, Q]] }] });
+  s.run(3000);
+  let hm = 0, k = 0;
+  for (let j = 0; j < ny; j++) for (let i = 60; i < 140; i++) { hm += s.h[j * nx + i]; k++; }
+  hm /= k;
+  const b = s.balance();
+  const qOut = (() => { let q = 0; for (let j = 0; j < ny; j++) q += s.hu[j * nx + 150] * dx; return q; })();
+  check('등류 수심 (2차, 단면 유입 + 하류 수위 경계)', Math.abs(hm - hn) / hn < 0.05 && Math.abs(qOut - Q) / Q < 0.02 && Math.abs(b.err) / b.vin < 1e-6, { 등류수심_해석_m: +hn.toFixed(4), 수치_m: +hm.toFixed(4), 유량_m3_s: +qOut.toFixed(3), 부피오차: Math.abs(b.err) / b.vin });
+}
+
+{
+  const G = synthGrid(80, 60, 0.5, (x, y) => 0.02 * x + 0.3 * Math.exp(-((x - 20) ** 2 + (y - 15) ** 2) / 20));
+  for (let j = 10; j < 50; j++) G.crestX[j * 79 + 40] = 0.02 * 20 + 0.25;
+  const src = cellsInRadius(G, 30 * 80 + 70, 1);
+  const s = new SWECPU(G, { n: 0.02, tEnd: 400, order: 2, bc: { W: { type: 'open' }, E: { type: 'wall' }, S: { type: 'wall' }, N: { type: 'wall' } }, sources: [{ cells: src }], hydro: [[0, 0.2], [120, 0.2], [121, 0]], drains: [{ cells: [5 * 80 + 5], Q: 0.01 }] });
+  s.run(400);
+  const b = s.balance();
+  check('2차 부피 보존 (면별 경계, 문턱, 배수구)', Math.abs(b.err) / b.vin < 1e-6, { 유입_m3: +b.vin.toFixed(3), 저류_m3: +b.stored.toFixed(3), 배수_m3: +b.drain.toFixed(3), 경계유출_m3: +b.bound.toFixed(3), 상대오차: Math.abs(b.err) / b.vin });
 }
 
 {
