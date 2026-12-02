@@ -128,3 +128,36 @@ export function defaultRoles(model) {
   }
   return r;
 }
+
+export function openGroups(model, roles) {
+  const P = model.pos;
+  const T = model.tris;
+  const ids = new Map();
+  const weld = new Int32Array(P.length / 3);
+  for (let v = 0; v < weld.length; v++) {
+    const k = `${Math.round(P[3 * v] * 10)},${Math.round(P[3 * v + 1] * 10)},${Math.round(P[3 * v + 2] * 10)}`;
+    let id = ids.get(k);
+    if (id === undefined) { id = ids.size; ids.set(k, id); }
+    weld[v] = id;
+  }
+  const per = new Map();
+  for (let t = 0; t < T.length / 3; t++) {
+    const g = model.triGroup[t];
+    if (roles[g] !== 'structure') continue;
+    if (!per.has(g)) per.set(g, new Map());
+    const E = per.get(g);
+    for (let e = 0; e < 3; e++) {
+      const a = weld[T[3 * t + e]], b = weld[T[3 * t + ((e + 1) % 3)]];
+      if (a === b) continue;
+      const k = a < b ? a * 4194304 + b : b * 4194304 + a;
+      E.set(k, (E.get(k) || 0) + 1);
+    }
+  }
+  const out = [];
+  for (const [g, E] of per) {
+    let open = 0, nm = 0;
+    for (const n of E.values()) { if (n === 1) open++; else if (n > 2) nm++; }
+    if (open || nm) out.push({ group: g, name: model.groups[g], open, nonManifold: nm });
+  }
+  return out;
+}

@@ -1,6 +1,6 @@
 import { THREE, createViewer, setLegend } from '../core/js/viewer.js';
 import { $, el, fmt, download } from '../core/js/util.js';
-import { parseOBJ, parseSTL, mergeModels, defaultRoles } from './geom.js';
+import { parseOBJ, parseSTL, mergeModels, defaultRoles, openGroups } from './geom.js';
 import { buildGrid, autoDx, domainBox, cellOf, worldToGrid, cellsInRadius, WALL } from './grid.js';
 import { fillSpill } from './fillspill.js';
 import { createRunner } from './runner.js';
@@ -117,13 +117,24 @@ function showModel(fit = true) {
   markers();
 }
 
+function checkClosed() {
+  S.openG = S.model ? openGroups(S.model, S.roles).filter((o) => o.open > 0) : [];
+  S.openSet = new Set(S.openG.map((o) => o.group));
+}
+
 function renderGroups() {
+  checkClosed();
   const L = $('groupList');
   L.innerHTML = '';
   S.model.groups.forEach((g, i) => {
     const it = el('div', 'item');
     const top = el('div', 'top');
     top.append(el('span', 'grow', g));
+    if (S.openSet.has(i)) {
+      const w = el('span', 'warnbadge', '열린 메쉬');
+      w.title = '닫히지 않은 메쉬입니다. 복셀 판정이 빗나갈 수 있습니다.';
+      top.append(w);
+    }
     const sel = document.createElement('select');
     for (const [v, t] of [['terrain', '지형 · 바닥'], ['structure', '구조물'], ['ignore', '계산 제외']]) {
       const o = new Option(t, v);
@@ -132,6 +143,8 @@ function renderGroups() {
     }
     sel.onchange = () => {
       S.roles[i] = sel.value;
+      checkClosed();
+      warnings();
       S.G = null;
       $('gridState').textContent = '다시 만들어야 함';
       showModel(false);
@@ -310,6 +323,10 @@ function estimate() {
 
 function warnings() {
   const w = [];
+  if (S.model && S.openG && S.openG.length) {
+    const names = S.openG.slice(0, 4).map((o) => `${o.name}(구멍 모서리 ${o.open}개)`).join(', ');
+    w.push([`구조물 메쉬 ${S.openG.length}개가 닫혀 있지 않습니다: ${names}${S.openG.length > 4 ? ' 외' : ''}. 건물은 닫힌 메쉬여야 복셀 판정이 정확합니다. Rhino 에서 구멍을 메우고(FillMeshHoles, MeshRepair) 다시 내보내거나, 주황색 복셀이 건물을 제대로 덮는지 확인해 주세요.`, 1]);
+  }
   if (S.model && !S.G) w.push(['격자를 아직 만들지 않았습니다. 실행하면 자동으로 만듭니다.']);
   if (S.G) {
     for (const s of S.sources) if (!cellsFor(s).length) w.push([`${s.id}: 계산 영역 밖이거나 막힌 칸입니다`, 1]);

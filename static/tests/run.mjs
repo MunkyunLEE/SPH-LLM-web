@@ -3,7 +3,7 @@ import { synthGrid, ritter, stoker, check, results } from './helpers.mjs';
 import { SWECPU } from '../js/swe_cpu.js';
 import { fillSpill } from '../js/fillspill.js';
 import { buildGrid, cellsInRadius, WALL } from '../js/grid.js';
-import { parseOBJ, defaultRoles } from '../js/geom.js';
+import { parseOBJ, parseSTL, defaultRoles, openGroups } from '../js/geom.js';
 import { parse } from '../js/rules.js';
 
 const here = new URL('.', import.meta.url).pathname;
@@ -204,6 +204,20 @@ for (const nx of [200, 400]) {
   ];
   const bad = C.filter(([t, f]) => { try { return !f(parse(t)); } catch (e) { return true; } }).map(([t]) => t);
   check(`문장 규칙 해석 (${C.length}문장)`, !bad.length, { 실패: bad });
+}
+
+{
+  const box = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nv 0 0 1\nv 1 0 1\nv 0 1 1\nv 1 1 1\n';
+  const faces = ['1 3 4 2', '5 6 8 7', '1 2 6 5', '3 7 8 4', '1 5 7 3', '2 4 8 6'];
+  const closed = parseOBJ('g terrain\nv -5 -5 0\nv 5 -5 0\nv 5 5 0\nv -5 5 0\nf 1 2 3 4\ng closedbox\n' + box.replace(/v (\S+) (\S+) (\S+)/g, (m, a, b, c) => `v ${a} ${b} ${c}`).replace(/^/, '') + faces.map((f) => 'f ' + f.split(' ').map((k) => +k + 4).join(' ')).join('\n') + '\ng openbox\n' + box + faces.slice(1).map((f) => 'f ' + f.split(' ').map((k) => +k + 12).join(' ')).join('\n'));
+  const og = openGroups(closed, defaultRoles(closed));
+  const tri = [];
+  const V = [[0,0,0],[1,0,0],[0,1,0],[1,1,0],[0,0,1],[1,0,1],[0,1,1],[1,1,1]];
+  for (const f of faces) { const q = f.split(' ').map((k) => V[+k - 1]); tri.push([q[0], q[1], q[2]], [q[0], q[2], q[3]]); }
+  const txt = 'solid b\n' + tri.map((t) => 'facet normal 0 0 0\nouter loop\n' + t.map((p) => `vertex ${p.join(' ')}`).join('\n') + '\nendloop\nendfacet').join('\n') + '\nendsolid b\n';
+  const stl = parseSTL(new TextEncoder().encode(txt).buffer, 'mm', 'b');
+  const og2 = openGroups(stl, ['structure']);
+  check('열린 메쉬 판정 (닫힌 상자 / 한 면 없는 상자 / STL 용접)', og.length === 1 && og[0].name === 'openbox' && og[0].open === 4 && og2.length === 0, { 결과: og.map((o) => `${o.name}:${o.open}`), STL_닫힘: og2.length === 0 });
 }
 
 writeFileSync(here + 'results.json', JSON.stringify({ date: new Date().toISOString(), results, curves }, null, 1));
