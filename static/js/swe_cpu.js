@@ -71,6 +71,8 @@ export class SWECPU {
     this.vin = 0;
     this.vdrain = 0;
     this.vbound = 0;
+    this.vforce = 0;
+    this.stage = cfg.stage ? { cells: Int32Array.from(cfg.stage.cells), tab: cfg.stage.level.slice().sort((a, b) => a[0] - b[0]) } : null;
     this.v0 = this.stored();
     this.fx = new Float64Array((G.nx + 1) * G.ny * 5);
     this.fy = new Float64Array(G.nx * (G.ny + 1) * 5);
@@ -316,6 +318,21 @@ export class SWECPU {
       hu[c] = HU;
       hv[c] = HV;
     }
+    if (this.stage) {
+      const tb = this.stage.tab;
+      const L = this.t + dt >= tb[tb.length - 1][0] ? tb[tb.length - 1][1] : hydroAt(tb, this.t + dt);
+      const bed = this.G.bed;
+      let add = 0;
+      for (const c of this.stage.cells) {
+        const need = L - bed[c] - h[c];
+        if (need > 0) {
+          h[c] += need;
+          add += need;
+          smax = Math.max(smax, Math.max(Math.abs(hu[c]), Math.abs(hv[c])) / h[c] + Math.sqrt(g * h[c]));
+        }
+      }
+      this.vforce += add * A;
+    }
     for (const q of qs) this.vin += q * dt;
     this.t += dt;
     this.steps++;
@@ -331,6 +348,7 @@ export class SWECPU {
 
   balance() {
     const st = this.stored();
-    return { vin: this.vin, stored: st - this.v0, drain: this.vdrain, bound: this.vbound, err: this.vin - (st - this.v0) - this.vdrain - this.vbound };
+    const vin = this.vin + this.vforce;
+    return { vin, force: this.vforce, stored: st - this.v0, drain: this.vdrain, bound: this.vbound, err: vin - (st - this.v0) - this.vdrain - this.vbound };
   }
 }

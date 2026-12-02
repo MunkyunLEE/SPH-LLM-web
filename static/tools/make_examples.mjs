@@ -159,5 +159,53 @@ const presets = [];
   });
 }
 
+{
+  const o = new Obj();
+  const C = [300, 330];
+  const canyons = [[-Math.PI / 2, 0.96], [-0.5, 0.95], [2.8, 0.85]];
+  const sm = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const z = (x, y) => {
+    const r = Math.hypot(x - C[0], y - C[1]);
+    const th = Math.atan2(y - C[1], x - C[0]);
+    const basin = 6 + 0.0003 * r * r;
+    const low = 1 + 0.012 * y + 0.6 * Math.sin(x / 40) * Math.cos(y / 55);
+    const base = basin + (low - basin) * sm(130, 230, r);
+    let cf = 1;
+    for (const [a, d] of canyons) {
+      let dth = Math.atan2(Math.sin(th - a), Math.cos(th - a));
+      cf -= d * Math.exp(-((dth / 0.11) ** 2)) * (r > 120 ? 1 : 0.4);
+    }
+    const ring = 30 * Math.exp(-(((r - 150) / 20) ** 2)) * Math.max(0.03, cf);
+    const hills = 6 * Math.exp(-(((r - 150) / 60) ** 2)) * (0.5 + 0.5 * Math.sin(3 * th + 1)) * Math.max(0.1, cf);
+    return base + ring + hills;
+  };
+  o.group('terrain');
+  o.heightfield(0, 0, 600, 520, 150, 130, z);
+  const blds = [];
+  for (let i = 0; i < 5; i++) for (let j = 0; j < 3; j++) blds.push([200 + i * 45, 40 + j * 38, 16, 12, 9 + ((i + j) % 3) * 4]);
+  for (const [x, y] of [[505, 165], [540, 205], [500, 240], [560, 150]]) blds.push([x, y, 14, 12, 8]);
+  for (const [x, y] of [[90, 380], [60, 420], [120, 430]]) blds.push([x, y, 14, 12, 8]);
+  blds.forEach(([x, y, w, d, h], k) => {
+    o.group('bld_' + String(k + 1).padStart(2, '0'));
+    const b = z(x, y);
+    o.box(x - w / 2, y - d / 2, b - 1, x + w / 2, y + d / 2, b + h);
+  });
+  const off = [512000, 274000, 42000];
+  writeFileSync(new URL('basin_overflow.obj', dir), shifted(o, off));
+  const poly = [];
+  for (let k = 0; k < 28; k++) {
+    const a = (2 * Math.PI * k) / 28;
+    poly.push([off[0] + (C[0] + 112 * Math.cos(a)) * 1000, off[1] + (C[1] + 112 * Math.sin(a)) * 1000]);
+  }
+  presets.push({
+    id: 'basin_overflow', name: '⑤ 산으로 둘러싸인 저수지 — 수위 상승 범람 (600 × 520 m)', file: 'basin_overflow.obj', unit: 'mm',
+    dx: 2.5, overlap: 0.5, open: true, n: 0.035, tEnd: 2400, hWet: 0.03, order: 1, tint: 'mud',
+    bc: { W: 'open', E: 'open', S: 'open', N: 'wall' },
+    floodZones: [{ poly, rise: 5, tRise: 900 }],
+    sources: [], drains: [], probes: [[off[0] + 300000, off[1] + 160000], [off[0] + 520000, off[1] + 200000]],
+    note: '가운데 움푹한 저수지를 산이 둘러싸고, 사이사이 협곡 세 곳(안장 높이가 서로 다름)이 있습니다. 범람 영역(폴리라인) 안을 먼저 평평하게 채운 수면을 0 m 로 두고, 15분 동안 5 m 까지 올립니다. 낮은 협곡부터 넘쳐 아래 마을로 흐르는지 봅니다.',
+  });
+}
+
 writeFileSync(new URL('presets.json', dir), JSON.stringify(presets, null, 1));
 console.log(presets.map((p) => p.id).join(', '));
