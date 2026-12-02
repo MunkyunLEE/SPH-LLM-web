@@ -27,3 +27,5 @@ button:disabled{opacity:.45;cursor:default}
 .warnbadge{font-size:10px;color:var(--warn);border:1px solid var(--warn);border-radius:4px;padding:0 5px;margin-right:6px;white-space:nowrap}
 .file.btnlike{margin:0}
 .file.btnlike span{padding:7px 10px}
+#right .chat{flex:1 0 auto;min-height:auto}
+#right #chatLog{flex:1 1 auto;min-height:180px;max-height:48vh}
