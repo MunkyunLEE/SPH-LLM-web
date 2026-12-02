@@ -9,6 +9,7 @@ import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker
 import { zoneSetup } from './floodzone.js';
 import { parse as parseRule, CHIPS } from './rules.js';
 import * as R from './results.js';
+import { encodeResult, decodeResult, modelFrom } from './store.js';
 
 const V = createViewer($('gl'), $('gizmo'));
 V.start();
@@ -598,6 +599,52 @@ $('shot').onclick = () => download(V.snapshot(2400), 'flood.png');
 $('expCsv').onclick = () => R.exportCsv(S);
 $('expAsc').onclick = () => R.exportAsc(S);
 $('expZone').onclick = () => R.exportZones(S);
+$('saveRes').onclick = async () => {
+  if (!S.res || S.res.live) return note('저장할 결과가 없습니다', true);
+  try {
+    $('storeInfo').textContent = '저장 중…';
+    const { blob, raw } = await encodeResult(S);
+    const base = (S.name || 'flood').replace(/\.(obj|stl)/gi, '').replace(/[^\w가-힣.-]+/g, '_').slice(0, 40);
+    download(URL.createObjectURL(blob), `${base}_result.swe`);
+    $('storeInfo').textContent = `저장했습니다: ${(blob.size / 1048576).toFixed(1)} MB (압축 전 ${(raw / 1048576).toFixed(1)} MB), 프레임 ${S.res.frames.length}장`;
+  } catch (e) {
+    $('storeInfo').textContent = '저장 실패: ' + e.message;
+  }
+};
+$('loadRes').onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    $('storeInfo').textContent = '불러오는 중…';
+    const t0 = performance.now();
+    const { head, arrays, frames } = await decodeResult(f);
+    S.model = modelFrom(head, arrays);
+    S.name = head.name;
+    S.roles = head.roles;
+    S.P = { ...DEF, ...head.P };
+    S.sources = head.sources || [];
+    S.drains = head.drains || [];
+    S.zones = head.zones || [];
+    S.lakes = head.lakes || [];
+    S.tint = head.tint;
+    S.probes = (head.probes || []).map((p) => ({ ...p }));
+    S.undo = [];
+    syncForm();
+    showModel(true);
+    makeGrid();
+    if (!S.G || S.G.nx !== head.grid.nx || S.G.ny !== head.grid.ny) throw new Error('격자가 저장 당시와 다릅니다');
+    for (const p of S.probes) p.c = cellAt(p);
+    const r = head.res;
+    S.res = { kind: r.kind, frames, h: frames[frames.length - 1].h, hu: frames[frames.length - 1].hu, hv: frames[frames.length - 1].hv, hmax: arrays.hmax, arr: arrays.arr || null, vmax: arrays.vmax || null, t: r.t, vin: r.vin, stored: r.stored, v0: r.v0, wall: r.wall, device: r.device, runner: r.runner, steps: r.steps, quick: r.quick, fi: frames.length - 1, live: false, lastPlot: 0 };
+    if (S.tr && frames[0].hu) S.tr.field(S.res.h, S.res.hu, S.res.hv);
+    R.show(S, V, $('field').value);
+    $('storeInfo').textContent = `불러왔습니다: ${head.name} · 저장 ${new Date(head.saved).toLocaleString('ko-KR')} · 프레임 ${frames.length}장 · ${((performance.now() - t0) / 1000).toFixed(1)} s`;
+    note(`저장된 결과를 불러왔습니다 (${r.kind === 'quick' ? '빠른 판정' : `시간 전개 ${fmt(r.t)} s`}). 재생 버튼으로 다시 볼 수 있습니다.`);
+  } catch (err) {
+    $('storeInfo').textContent = '불러오기 실패: ' + err.message;
+  }
+  e.target.value = '';
+};
 $('expJson').onclick = () => download(URL.createObjectURL(new Blob([JSON.stringify({ file: S.name, roles: Object.fromEntries((S.model?.groups || []).map((g, i) => [g, S.roles[i]])), ...JSON.parse(snapshot()) }, null, 1)], { type: 'application/json' })), 'flood_case.json');
 
 function applyVis() {
