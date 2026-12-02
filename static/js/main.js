@@ -5,7 +5,7 @@ import { buildGrid, autoDx, domainBox, cellOf, worldToGrid, cellsInRadius, WALL 
 import { fillSpill } from './fillspill.js';
 import { createRunner } from './runner.js';
 import { gpuAvailable, isSoftware } from './swe_gpu.js';
-import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker, tintWet, zoneLine } from './view.js';
+import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker, tintWet, wetOverlay, zoneLine } from './view.js';
 import { zoneSetup } from './floodzone.js';
 import { parse as parseRule, CHIPS } from './rules.js';
 import * as R from './results.js';
@@ -589,7 +589,11 @@ function applyVis() {
 }
 for (const id of ['vModel', 'vVox', 'vCrest', 'vBed', 'vWater', 'vTr']) $(id).onchange = applyVis;
 $('zScale').onchange = () => { V.scene.scale.z = +$('zScale').value; };
-S.paintWet = () => tintWet(S.meshes, S.G, S.res && S.res.hmax, S.P.hWet, $('vWetT').checked && S.mode === 'out');
+S.paintWet = () => {
+  const on = $('vWetT').checked && S.mode === 'out';
+  tintWet(S.meshes, S.G, S.res && S.res.hmax, S.P.hWet, on);
+  wetOverlay(S.meshes, S.G, S.res && S.res.hmax, S.P.hWet, on);
+};
 $('vWetT').onchange = () => S.paintWet();
 let lastAnim = performance.now();
 const anim = (now) => {
@@ -778,6 +782,7 @@ $('legend').hidden = true;
     if (q.get('tEnd')) { S.P.tEnd = +q.get('tEnd'); syncForm(); }
     if (q.get('device')) { S.P.device = q.get('device'); syncForm(); }
     if (q.get('spin')) { S.P.spin = +q.get('spin'); syncForm(); }
+    if (q.get('live') === '0') $('vLive').checked = false;
     if (q.get('dx')) { S.P.dx = +q.get('dx'); syncForm(); makeGrid(); }
     if (q.get('run') === 'quick') runQuick();
     if (q.get('run') === 'time') runTime();

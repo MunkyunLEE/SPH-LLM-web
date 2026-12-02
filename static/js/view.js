@@ -484,3 +484,62 @@ export function zoneLine(V, pts, closed, color = 0xffd84d) {
   l.renderOrder = 10;
   return l;
 }
+
+const WL_VS = `
+attribute float wl;
+varying float vZ;
+varying float vWl;
+void main() {
+  vZ = position.z;
+  vWl = wl;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const WL_FS = `
+uniform float band;
+varying float vZ;
+varying float vWl;
+void main() {
+  if (vZ > vWl) discard;
+  float d = vWl - vZ;
+  vec3 c = d < band ? vec3(0.35, 0.95, 1.0) : vec3(0.42, 0.3, 0.17) * (0.75 + 0.25 * smoothstep(0.0, 1.0, d));
+  gl_FragColor = vec4(c, d < band ? 1.0 : 0.9);
+}`;
+
+export function wetOverlay(meshes, G, hmax, hw, on) {
+  for (const m of meshes) {
+    if (m.userData.terrain) continue;
+    let ov = m.userData.ov;
+    if (!on || !hmax || !G) {
+      if (ov) ov.visible = false;
+      continue;
+    }
+    if (!ov) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', m.geometry.attributes.position);
+      g.setAttribute('wl', new THREE.BufferAttribute(new Float32Array(m.geometry.attributes.position.count), 1));
+      ov = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: { band: { value: 0.06 } }, vertexShader: WL_VS, fragmentShader: WL_FS, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 }));
+      ov.renderOrder = 6;
+      ov.frustumCulled = false;
+      m.add(ov);
+      m.userData.ov = ov;
+    }
+    ov.visible = true;
+    const P = ov.geometry.attributes.position.array;
+    const W = ov.geometry.attributes.wl.array;
+    const { nx, ny, dx, bed, solid } = G;
+    for (let v = 0; v < W.length; v++) {
+      const i = Math.floor(P[3 * v] / dx), j = Math.floor(P[3 * v + 1] / dx);
+      let wl = -1e9;
+      for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+        const ii = i + di, jj = j + dj;
+        if (ii < 0 || jj < 0 || ii >= nx || jj >= ny) continue;
+        const c = jj * nx + ii;
+        if (solid[c] || !(hmax[c] > hw)) continue;
+        wl = Math.max(wl, bed[c] + hmax[c]);
+      }
+      W[v] = wl;
+    }
+    ov.geometry.attributes.wl.needsUpdate = true;
+  }
+}
