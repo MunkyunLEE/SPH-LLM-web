@@ -109,10 +109,18 @@
   <aside id="right">
     <div class="topbar"><a class="btn ghost" href="theory.html" target="_blank" rel="noopener">Theory · 원리와 설계</a></div>
     <section class="chat">
-      <h2>조건 · 결과 지시 <small>규칙 기반</small></h2>
+      <h2>조건 · 결과 지시 <small id="chatMode">규칙 기반</small></h2>
       <div id="chips"></div>
       <div id="chatLog"></div>
       <form id="chatForm"><textarea id="chatInput" rows="3" placeholder="예: 이 위치에서 50 m³ 넘쳐 / 20 L/s 로 10분 동안 / 격자 1 m / 해석 실행"></textarea><button class="primary" type="submit">보내기</button></form>
+    </section>
+    <section>
+      <h2>LLM 연결 <small>선택</small></h2>
+      <div class="row"><label>주소 (OpenAI 호환)<input id="llmUrl" type="text" placeholder="예: http://localhost:11434/v1"></label></div>
+      <div class="row two"><label>모델<input id="llmModel" type="text" placeholder="예: qwen2.5:14b"></label><label>API 키<input id="llmKey" type="password" placeholder="없으면 비움"></label></div>
+      <div class="row two"><label>방식<select id="llmMode"><option value="rule_first">규칙 우선 (모르는 문장만 LLM)</option><option value="llm">항상 LLM</option><option value="rule">규칙만</option></select></label><label class="check"><input id="llmKeep" type="checkbox"> 키를 이 브라우저에 저장</label></div>
+      <div class="row two"><button id="llmSave" class="ghost" type="button">저장</button><button id="llmTest" class="ghost" type="button">연결 시험</button></div>
+      <div id="llmInfo" class="info">브라우저에서 직접 호출하므로 LLM 서버가 CORS 를 허용해야 합니다 (Ollama: OLLAMA_ORIGINS=*, LM Studio: CORS 켜기). 키는 이 PC 브라우저에만 남습니다.</div>
     </section>
     <section>
       <h2>내보내기</h2>

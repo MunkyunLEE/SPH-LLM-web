@@ -5,6 +5,7 @@ import { fillSpill } from '../js/fillspill.js';
 import { buildGrid, cellsInRadius, WALL } from '../js/grid.js';
 import { parseOBJ, parseSTL, defaultRoles, openGroups } from '../js/geom.js';
 import { parse } from '../js/rules.js';
+import { validateOps } from '../js/ops.js';
 
 const here = new URL('.', import.meta.url).pathname;
 
@@ -194,15 +195,31 @@ for (const nx of [200, 400]) {
     ['격자 20 cm 로 해줘', (r) => r.ops[0].value === 0.2],
     ['겹침 기준 40%', (r) => r.ops[0].key === 'overlap' && r.ops[0].value === 0.4],
     ['해석 시간 2시간', (r) => r.ops[0].key === 'tEnd' && r.ops[0].value === 7200],
-    ['경계 열어줘', (r) => r.ops[0].key === 'open' && r.ops[0].value === true],
+    ['경계 열어줘', (r) => r.ops.length === 4 && r.ops.every((o) => o.key === 'bc' && o.value === 'open')],
     ['배수구 5 L/s', (r) => r.ops[0].what === 'drain' && r.ops[0].Q === 5],
     ['200 L/min 로 5분', (r) => Math.abs(r.ops[0].Q - 200 / 60) < 1e-9 && r.ops[0].dur === 300],
     ['빠른 판정', (r) => r.run === 'quick'],
     ['해석 실행', (r) => r.run === 'time'],
     ['되돌려줘', (r) => r.undo],
     ['날씨 어때', (r) => !r.ops.length && r.notes.length],
+    ['범람 영역 수위 3 m 올려', (r) => r.ops[0].op === 'update' && r.ops[0].id === '*zones' && r.ops[0].fields.rise === 3],
+    ['범람 영역 수위 2 m 를 20분 동안 올려', (r) => r.ops[0].fields.rise === 2 && r.ops[0].fields.tRise === 1200],
+    ['bld_09 주변 반경 30 m 범람 영역 수위 4 m', (r) => r.ops[0].op === 'zone' && r.ops[0].at.group === 'bld_09' && r.ops[0].radius === 30 && r.ops[0].rise === 4],
+    ['남쪽 경계 열어', (r) => r.ops.length === 1 && r.ops[0].key === 'bc' && r.ops[0].side === 'S' && r.ops[0].value === 'open'],
+    ['서쪽 경계 막고 동쪽 경계 열어', (r) => r.ops.length === 2 && r.ops[0].side === 'W' && r.ops[0].value === 'wall' && r.ops[1].side === 'E' && r.ops[1].value === 'open'],
+    ['2차 정확도로', (r) => r.ops[0].key === 'order' && r.ops[0].value === 2],
+    ['초기 흐름 10분', (r) => r.ops[0].key === 'spin' && r.ops[0].value === 600],
+    ['배수구가 막혔다고 쳐', (r) => r.ops[0].op === 'update' && r.ops[0].id === '*drains' && r.ops[0].fields.Q === 0],
+    ['유량 두 배로', (r) => r.ops[0].op === 'update' && r.ops[0].fields.scale === 2],
+    ['10분 뒤부터 새', (r) => r.ops[0].op === 'update' && r.ops[0].fields.t0 === 600],
+    ['bld_09 남쪽 5 m 떨어진 곳에서 30 L/s 로 10분', (r) => r.ops[0].op === 'add' && r.ops[0].at.group === 'bld_09' && r.ops[0].at.side === 'S' && r.ops[0].at.dist === 5 && r.ops[0].Q === 30],
+    ['최대 수심으로 보여줘', (r) => r.ops[0].op === 'view' && r.ops[0].field === 'hmax'],
+    ['높이 3배', (r) => r.ops[0].op === 'view' && r.ops[0].zScale === 3 && r.ops.length === 1],
+    ['어디가 먼저 잠겨?', (r) => r.question],
+    ['건물 몇 동 잠겨?', (r) => r.question],
+    ['bld_09 은 언제 잠겨?', (r) => r.question],
   ];
-  const bad = C.filter(([t, f]) => { try { return !f(parse(t)); } catch (e) { return true; } }).map(([t]) => t);
+  const bad = C.filter(([t, f]) => { try { return !f(parse(t, { groups: ['bld_09', 'terrain'] })); } catch (e) { return true; } }).map(([t]) => t);
   check(`문장 규칙 해석 (${C.length}문장)`, !bad.length, { 실패: bad });
 }
 
@@ -218,6 +235,25 @@ for (const nx of [200, 400]) {
   const stl = parseSTL(new TextEncoder().encode(txt).buffer, 'mm', 'b');
   const og2 = openGroups(stl, ['structure']);
   check('열린 메쉬 판정 (닫힌 상자 / 한 면 없는 상자 / STL 용접)', og.length === 1 && og[0].name === 'openbox' && og[0].open === 4 && og2.length === 0, { 결과: og.map((o) => `${o.name}:${o.open}`), STL_닫힘: og2.length === 0 });
+}
+
+{
+  const ctx = { ids: ['s1', 'z2', '*zones', '*last'], groups: ['terrain', 'bld_01'], boxes: { bld_01: [10000, 20000, 0, 20000, 30000, 9000] } };
+  const v = validateOps([
+    { op: 'set', key: 'dx', value: 0.5 },
+    { op: 'set', key: 'dx', value: 999 },
+    { op: 'set', key: 'bc', side: '남', value: 'open' },
+    { op: 'add', what: 'source', at: { group: 'bld_01', side: 'S', dist: 5 }, mode: 'flow', Q: 30, dur: 600 },
+    { op: 'add', what: 'source', at: { group: 'nope' }, mode: 'volume', V: 10 },
+    { op: 'zone', at: { group: 'bld_01', side: 'C' }, radius: 20, rise: 3 },
+    { op: 'update', id: 'z2', rise: 2 },
+    { op: 'update', id: 'z9', rise: 2 },
+    { op: 'role', group: 'bld_01', role: 'ignore' },
+    { op: 'run', mode: 'time' },
+    { op: 'fly' },
+  ], ctx);
+  const ok = v.ops.length === 7 && v.errors.length === 4 && v.ops[1].side === 'S' && v.ops[2].pos[0] === 15000 && v.ops[2].pos[1] === 15000 && v.ops[3].pts.length === 24;
+  check('LLM 지시 검증 (범위·그룹·id·알 수 없는 op 거르기)', ok, { 통과: v.ops.length, 거름: v.errors });
 }
 
 writeFileSync(here + 'results.json', JSON.stringify({ date: new Date().toISOString(), results, curves }, null, 1));

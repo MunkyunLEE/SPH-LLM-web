@@ -8,6 +8,9 @@ import { gpuAvailable, isSoftware } from './swe_gpu.js';
 import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker, tintWet, wetOverlay, zoneLine } from './view.js';
 import { zoneSetup } from './floodzone.js';
 import { parse as parseRule, CHIPS } from './rules.js';
+import { validateOps, groupBoxes } from './ops.js';
+import { answer, resultFacts } from './qa.js';
+import { ask as llmAsk, context as llmContext, cfgLoad, cfgSave, configured } from './llm.js';
 import * as R from './results.js';
 import { encodeResult, decodeResult, modelFrom } from './store.js';
 
@@ -91,6 +94,7 @@ async function loadFiles(files) {
   S.model = m;
   S.name = files.map((f) => f.name).join(', ');
   S.roles = defaultRoles(m);
+  S.boxes = groupBoxes(m);
   S.G = null;
   S.res = null;
   clearResult();
@@ -408,13 +412,15 @@ function hydroOf(s) {
     const last = tb.length ? tb[tb.length - 1][0] : 0;
     return [...tb, [last + 1e-3, 0]];
   }
+  const t0 = s.t0 || 0;
+  const sh = (tb) => tb.map(([t, q]) => [t + t0, q]);
   if (s.mode === 'flow') {
     const q = s.Q / 1000;
-    return [[0, q], [Math.max(s.dur || 0, 1e-3), q], [Math.max(s.dur || 0, 1e-3) + 1e-3, 0]];
+    return sh([[0, q], [Math.max(s.dur || 0, 1e-3), q], [Math.max(s.dur || 0, 1e-3) + 1e-3, 0]]);
   }
   const T = s.T == null ? 60 : s.T;
   const q = s.V / T;
-  return [[0, q], [T, q], [T + 1e-3, 0]];
+  return sh([[0, q], [T, q], [T + 1e-3, 0]]);
 }
 
 function solverCfg() {
@@ -426,7 +432,7 @@ function solverCfg() {
   for (const s of S.sources.slice(0, 8)) {
     const cells = cellsFor(s);
     if (!cells.length) continue;
-    if (s.mode === 'volume' && s.T === 0) {
+    if (s.mode === 'volume' && s.T === 0 && !s.t0) {
       h0 = h0 || new Float64Array(N);
       for (const c of cells) h0[c] += s.V / (cells.length * A);
     } else if (s.line) sources.push({ ...lineCells(s), hydro: hydroOf(s) });
@@ -619,6 +625,7 @@ $('loadRes').onchange = async (e) => {
     const t0 = performance.now();
     const { head, arrays, frames } = await decodeResult(f);
     S.model = modelFrom(head, arrays);
+    S.boxes = groupBoxes(S.model);
     S.name = head.name;
     S.roles = head.roles;
     S.P = { ...DEF, ...head.P };
@@ -744,74 +751,209 @@ $('modeOut').onclick = () => setMode('out');
 $('modeIn').onclick = () => setMode('in');
 
 const chat = {
-  add(role, text, extra) {
+  add(role, text, extra = {}) {
     const m = el('div', 'msg ' + (role === 'user' ? 'user' : 'bot'));
-    if (role !== 'user') m.append(el('span', 'tag', '규칙 기반'));
-    m.append(document.createTextNode(text));
-    if (extra && extra.ops && extra.ops.length) m.append(el('div', 'ops', extra.ops.map((o) => JSON.stringify(o)).join('\n')));
-    if (extra && extra.note) m.append(el('div', 'notetxt', extra.note));
+    if (role !== 'user') m.append(el('span', 'tag', extra.tag || '규칙 기반'));
+    const body = el('span', '', text);
+    m.append(body);
+    if (extra.ops && extra.ops.length) m.append(el('div', 'ops', extra.ops.map((o) => JSON.stringify(o)).join('\n')));
+    if (extra.note) m.append(el('div', 'notetxt', extra.note));
     $('chatLog').append(m);
     $('chatLog').scrollTop = $('chatLog').scrollHeight;
+    return { m, body };
   },
 };
+S.hist = [];
+{
+  const c = cfgLoad();
+  $('llmUrl').value = c.url || '';
+  $('llmModel').value = c.model || '';
+  $('llmKey').value = c.key || '';
+  $('llmMode').value = c.mode || 'rule_first';
+  $('llmKeep').checked = !!c.key;
+}
+function llmCfg() {
+  return { url: $('llmUrl').value.trim(), model: $('llmModel').value.trim(), key: $('llmKey').value.trim(), mode: $('llmMode').value };
+}
+function llmBadge() {
+  const c = llmCfg();
+  $('chatMode').textContent = configured(c) && c.mode !== 'rule' ? (c.mode === 'llm' ? 'LLM' : '규칙 + LLM') : '규칙 기반';
+}
+for (const id of ['llmUrl', 'llmModel', 'llmMode']) $(id).addEventListener('change', llmBadge);
+$('llmSave').onclick = () => {
+  cfgSave(llmCfg(), $('llmKeep').checked);
+  llmBadge();
+  $('llmInfo').textContent = '저장했습니다' + ($('llmKeep').checked ? ' (키 포함)' : ' (키는 저장하지 않음)');
+};
+$('llmTest').onclick = async () => {
+  const c = llmCfg();
+  if (!configured(c)) return void ($('llmInfo').textContent = '주소와 모델을 넣어 주세요');
+  $('llmInfo').textContent = '시험 중…';
+  const t0 = performance.now();
+  try {
+    const r = await llmAsk(c, 'MODEL: null\nCASE: {}', '연결 시험입니다. ops 는 빈 배열, reply 에는 "연결되었습니다" 라고만 답하세요.');
+    $('llmInfo').textContent = `응답 ${((performance.now() - t0) / 1000).toFixed(1)} s: ${r.reply}`;
+  } catch (e) {
+    $('llmInfo').textContent = '실패: ' + e.message;
+  }
+  llmBadge();
+};
+llmBadge();
 
-function applyOps(r) {
+function opsCtx() {
+  const ids = ['*last', '*lastsrc', '*zones', '*drains', ...S.sources.map((x) => x.id), ...S.drains.map((x) => x.id), ...S.zones.map((x) => x.id), ...S.probes.map((x) => x.id)];
+  return { ids, groups: S.model ? S.model.groups : [], boxes: S.boxes || {} };
+}
+
+function applyOps(ops) {
   const said = [];
+  const runs = [];
   let regrid = false;
-  if (r.ops.length) pushUndo();
-  for (const o of r.ops) {
+  if (ops.some((o) => !['run', 'view'].includes(o.op))) pushUndo();
+  const NAME = { dx: (v) => `격자 ${v} m`, overlap: (v) => `겹침 기준 ${Math.round(v * 100)}%`, n: (v) => `Manning n ${v}`, tEnd: (v) => `해석 시간 ${fmt(v / 60)}분`, hWet: (v) => `침수 판정 수심 ${fmt(v * 1000)} mm`, cfl: (v) => `CFL ${v}`, spin: (v) => (v ? `초기 흐름 ${fmt(v / 60)}분` : '초기 흐름 없음'), order: (v) => `${v}차 정확도`, device: (v) => `계산 장치 ${v.toUpperCase()}`, thin: (v) => `얇은 벽 처리 ${v ? '켬' : '끔'}`, open: (v) => (v ? '바깥 경계 열림' : '바깥 경계 막힘') };
+  const SD = { W: '서', E: '동', S: '남', N: '북' };
+  const lists = { sources: S.sources, drains: S.drains, zones: S.zones, probes: S.probes };
+  const byId = (id) => {
+    for (const [k, L] of Object.entries(lists)) {
+      const i = L.findIndex((x) => x.id === id);
+      if (i >= 0) return [k, L, i];
+    }
+    return null;
+  };
+  const upd = (x, f) => {
+    const q = { ...f };
+    if (q.scale != null) {
+      const k = q.scale;
+      delete q.scale;
+      if (x.pts) x.rise = +(x.rise * k).toFixed(3);
+      else if (x.mode === 'flow') x.Q = +(x.Q * k).toFixed(3);
+      else if (x.mode === 'volume') x.V = +(x.V * k).toFixed(3);
+      else if (x.Q != null) x.Q = +(x.Q * k).toFixed(3);
+    }
+    Object.assign(x, q);
+  };
+  const desc = (x) => (x.pts ? `${x.id}: +${fmt(x.rise)} m / ${fmt(x.tRise / 60)}분` : x.mode === 'flow' ? `${x.id}: ${fmt(x.Q)} L/s × ${fmt(x.dur)} s${x.t0 ? `, ${fmt(x.t0 / 60)}분 뒤 시작` : ''}` : x.mode === 'volume' ? `${x.id}: 총량 ${fmt(x.V)} m³, ${x.T === 0 ? '순간 방출' : `${x.T ?? 60} s 동안`}${x.t0 ? `, ${fmt(x.t0 / 60)}분 뒤 시작` : ''}` : `${x.id}: ${fmt(x.Q)} L/s`);
+  for (const o of ops) {
     if (o.op === 'set') {
-      S.P[o.key] = o.value;
-      if (['dx', 'overlap', 'thin'].includes(o.key)) regrid = true;
-      said.push({ dx: `격자 ${o.value} m`, overlap: `겹침 기준 ${Math.round(o.value * 100)}%`, n: `Manning n ${o.value}`, tEnd: `해석 시간 ${fmt(o.value / 60)}분`, hWet: `침수 판정 수심 ${fmt(o.value * 1000)} mm`, open: o.value ? '바깥 경계 열림' : '바깥 경계 닫힘', thin: `얇은 벽 처리 ${o.value ? '켬' : '끔'}`, device: `계산 장치 ${o.value.toUpperCase()}` }[o.key]);
-    } else if (o.op === 'clear') {
-      S[o.what] = [];
-      said.push(o.what === 'sources' ? '유입 모두 삭제' : '배수구 모두 삭제');
-    } else if (o.op === 'add') {
-      const list = o.what === 'drain' ? S.drains : S.sources;
-      let tgt = o.pos ? null : list[list.length - 1];
-      if (!tgt && !o.pos) {
-        said.push('위치가 없어 적용하지 못했습니다. "화면에서 위치 찍기" 후 다시 말씀해 주시거나 (x, y) m 로 알려 주세요.');
-        continue;
-      }
-      if (!tgt) {
-        addAt(o.what === 'drain' ? 'drain' : 'source', o.pos[0], o.pos[1]);
-        tgt = list[list.length - 1];
-      }
-      if (o.what === 'drain') {
-        tgt.Q = o.Q;
-        said.push(`${tgt.id} 배수 용량 ${fmt(o.Q)} L/s`);
-      } else if (o.mode === 'flow') {
-        Object.assign(tgt, { mode: 'flow', Q: o.Q }, o.dur ? { dur: o.dur } : {});
-        said.push(`${tgt.id}: ${fmt(tgt.Q)} L/s × ${fmt(tgt.dur)} s`);
+      if (o.key === 'bc') {
+        S.P.bc = { ...S.P.bc, [o.side]: o.value };
+        if (o.z != null) S.P.bcz = { ...(S.P.bcz || {}), [o.side]: o.z };
+        S.P.open = Object.values(S.P.bc).some((v) => v !== 'wall');
+        said.push(`${SD[o.side]}쪽 경계 ${BCN[o.value]}`);
       } else {
-        Object.assign(tgt, { mode: 'volume', V: o.V }, o.T != null ? { T: o.T } : {});
-        said.push(`${tgt.id}: 총량 ${fmt(tgt.V)} m³, ${tgt.T === 0 ? '순간 방출' : `${tgt.T ?? 60} s 동안 방출`}`);
+        S.P[o.key] = o.value;
+        if (['dx', 'overlap', 'thin'].includes(o.key)) regrid = true;
+        said.push(NAME[o.key] ? NAME[o.key](o.value) : `${o.key} = ${o.value}`);
       }
+    } else if (o.op === 'add') {
+      const L = { source: S.sources, drain: S.drains, probe: S.probes }[o.what];
+      const f = {};
+      for (const k of ['mode', 'V', 'T', 'Q', 'dur', 'r', 't0']) if (o[k] != null) f[k] = o[k];
+      if (o.pos) {
+        addAt(o.what, o.pos[0], o.pos[1], f);
+        said.push(`${L[L.length - 1].id} 추가 (${fmt(o.pos[0] / 1000)}, ${fmt(o.pos[1] / 1000)}) m` + (o.what !== 'probe' ? ' · ' + desc(L[L.length - 1]) : ''));
+      } else if (L.length && o.what !== 'probe') {
+        upd(L[L.length - 1], f);
+        said.push(desc(L[L.length - 1]));
+      } else said.push('위치가 없어 적용하지 못했습니다. 화면에서 찍거나, 그룹 이름과 방향(예: "building_A 남쪽 5 m")이나 (x, y) m 로 알려 주세요.');
+    } else if (o.op === 'zone') {
+      S.zones.push({ id: 'z' + S.seq++, pts: o.pts, rise: o.rise, tRise: o.tRise });
+      said.push(`범람 영역 ${S.zones[S.zones.length - 1].id} 추가 · +${fmt(o.rise)} m / ${fmt(o.tRise / 60)}분`);
+    } else if (o.op === 'update') {
+      let tg = [];
+      if (o.id === '*drains') tg = S.drains;
+      else if (o.id === '*zones') tg = S.zones;
+      else if (o.id === '*lastsrc') tg = S.sources.slice(-1);
+      else if (o.id === '*last') tg = S.sources.length ? S.sources.slice(-1) : S.zones.slice(-1);
+      else {
+        const f = byId(o.id);
+        if (f) tg = [f[1][f[2]]];
+      }
+      if (!tg.length) { said.push(o.id === '*zones' ? '범람 영역이 없습니다. 먼저 영역을 그려 주세요.' : o.id === '*drains' ? '배수구가 없습니다.' : '바꿀 대상이 없습니다.'); continue; }
+      for (const x of tg) { upd(x, o.fields); said.push(desc(x)); }
+    } else if (o.op === 'remove') {
+      const f = byId(o.id);
+      if (f) { f[1].splice(f[2], 1); said.push(`${o.id} 삭제`); }
+    } else if (o.op === 'clear') {
+      for (const k of o.what === 'all' ? ['sources', 'drains', 'zones', 'probes'] : [o.what]) S[k] = [];
+      said.push({ sources: '유입 모두 삭제', drains: '배수구 모두 삭제', zones: '범람 영역 모두 삭제', probes: '프로브 모두 삭제', all: '유입·배수구·범람 영역·프로브 모두 삭제' }[o.what]);
+    } else if (o.op === 'role') {
+      const i = S.model.groups.indexOf(o.group);
+      S.roles[i] = o.role;
+      regrid = true;
+      said.push(`${o.group} 역할: ${{ terrain: '지형·바닥', structure: '구조물', ignore: '계산 제외' }[o.role]}`);
+    } else if (o.op === 'run') runs.push(o.mode);
+    else if (o.op === 'view') {
+      if (o.field) { $('field').value = o.field; if (S.res) R.show(S, V, o.field); said.push(`보기: ${$('field').selectedOptions[0].textContent}`); }
+      if (o.zScale) { $('zScale').value = String(o.zScale); V.scene.scale.z = o.zScale; said.push(`높이 배율 ×${o.zScale}`); }
     }
   }
   syncForm();
-  if (regrid && S.model) makeGrid();
+  if (regrid && S.model) { showModel(false); makeGrid(); }
   else refresh();
-  return said;
+  return { said, runs };
+}
+
+function doRuns(runs, said) {
+  for (const r of runs) {
+    if (r === 'quick') { runQuick(); said.push('빠른 판정을 실행했습니다.'); }
+    else if (r === 'time') { runTime(); said.push('시간 전개를 시작합니다.'); }
+    else if (r === 'grid') { makeGrid(); said.push('격자를 다시 만들었습니다.'); }
+  }
+}
+
+async function viaLLM(text, factsOnly) {
+  const c = llmCfg();
+  const ph = chat.add('bot', 'LLM 에 묻는 중…', { tag: 'LLM' });
+  try {
+    const facts = resultFacts(S);
+    const ctx = llmContext(S, facts);
+    let r = await llmAsk(c, ctx, text, S.hist);
+    let v = validateOps(r.ops, opsCtx());
+    if (v.errors.length && !factsOnly) {
+      r = await llmAsk(c, ctx, text, S.hist, v.errors.join('; '));
+      v = validateOps(r.ops, opsCtx());
+    }
+    const res = factsOnly ? { said: [], runs: [] } : applyOps(v.ops.filter((o) => o.op !== 'run'));
+    if (!factsOnly) res.runs.push(...v.ops.filter((o) => o.op === 'run').map((o) => o.mode));
+    doRuns(res.runs, res.said);
+    const reply = [r.reply, ...res.said].filter(Boolean).join('\n');
+    ph.body.textContent = reply || '적용할 내용이 없습니다.';
+    if (v.ops.length) ph.m.append(el('div', 'ops', v.ops.map((o) => JSON.stringify(o)).join('\n')));
+    if (v.errors.length) ph.m.append(el('div', 'notetxt', '적용하지 않은 지시: ' + v.errors.join('; ')));
+    S.hist.push({ role: 'user', content: text }, { role: 'assistant', content: JSON.stringify({ ops: v.ops, reply: r.reply }) });
+    S.hist = S.hist.slice(-12);
+  } catch (e) {
+    ph.body.textContent = 'LLM 오류: ' + e.message;
+  }
+  $('chatLog').scrollTop = $('chatLog').scrollHeight;
 }
 
 function send(text) {
   if (!text.trim()) return;
   chat.add('user', text);
   $('chatInput').value = '';
-  const r = parseRule(text);
+  const c = llmCfg();
+  const useLLM = configured(c) && c.mode !== 'rule';
+  const r = parseRule(text, { groups: S.model ? S.model.groups : [] });
   if (r.undo) {
     $('undo').onclick();
     chat.add('bot', '되돌렸습니다.');
     return;
   }
-  const said = applyOps(r);
-  let reply = said.join('\n');
-  if (r.run === 'quick') { runQuick(); reply += (reply ? '\n' : '') + '빠른 판정을 실행했습니다.'; }
-  else if (r.run === 'time') { runTime(); reply += (reply ? '\n' : '') + '시간 전개를 시작합니다.'; }
-  else if (r.run === 'grid') { makeGrid(); reply += (reply ? '\n' : '') + '격자를 다시 만들었습니다.'; }
-  chat.add('bot', reply || r.notes.join('\n') || '적용할 내용이 없습니다.', { ops: r.ops });
+  if (r.question) {
+    const ans = answer(text, S);
+    if (ans && !(useLLM && c.mode === 'llm')) return void chat.add('bot', ans);
+    if (useLLM) return void viaLLM(text, true);
+    return void chat.add('bot', ans || '이 질문은 규칙으로 답하지 못했습니다. LLM 을 연결하면 결과 표를 근거로 답할 수 있습니다.');
+  }
+  const ruleHit = r.ops.length || r.run;
+  if (useLLM && (c.mode === 'llm' || !ruleHit)) return void viaLLM(text, false);
+  const v = validateOps(r.ops, opsCtx());
+  const res = applyOps(v.ops);
+  if (r.run) res.runs.push(r.run);
+  doRuns(res.runs, res.said);
+  chat.add('bot', res.said.join('\n') || r.notes.join('\n') || '적용할 내용이 없습니다.', { ops: v.ops, note: v.errors.length ? '적용하지 않은 지시: ' + v.errors.join('; ') : '' });
 }
 $('chatForm').onsubmit = (e) => { e.preventDefault(); send($('chatInput').value); };
 $('chatInput').addEventListener('keydown', (e) => {
