@@ -25,10 +25,14 @@
   <a class="sub" href="#swe-gpu">4-4. WebGPU 구현</a>
   <a class="sub" href="#swe-o2">4-5. 2차 정확도 (MUSCL)</a>
   <a class="sub" href="#swe-bc">4-6. 경계 · 초기 흐름 · 단면 유입</a>
-  <a href="#render">5-0. 화면 표현</a>
-  <a href="#verify">5. 검증</a>
-  <a href="#limits">6. 한계</a>
-  <a href="#refs">7. 참고 문헌</a>
+  <a href="#render">5. 화면 표현</a>
+  <a href="#verify">6. 검증</a>
+  <a class="sub" href="#verify-done">6-1. 해석해·내부 비교</a>
+  <a class="sub" href="#verify-plan">6-2. 공개 벤치마크 (예정)</a>
+  <a href="#chat">7. 문장 지시와 LLM</a>
+  <a href="#store">8. 결과 저장·불러오기</a>
+  <a href="#limits">9. 한계</a>
+  <a href="#refs">10. 참고 문헌</a>
 </nav>
 <main>
 <h2 id="overview">1. 한눈에 보기</h2>
@@ -37,14 +41,17 @@
 <tr><th>단계</th><th>내용</th></tr>
 <tr><td>형상 → 격자</td><td>지형은 칸별 실제 높이, 구조물은 3D 복셀로 간이화. 원본 형상은 반투명으로 그대로 보여 줌</td></tr>
 <tr><td>빠른 판정</td><td>낮은 웅덩이부터 채우고 넘치면 다음 웅덩이로. 최종 침수 범위·수심, 수 ms</td></tr>
-<tr><td>시간 전개</td><td>2D 천수 방정식, 유한체적 HLL + 정수압 재구성 (1차). WebGPU 계산, 없으면 CPU Worker</td></tr>
-<tr><td>결과</td><td>수심·최대 수심·도달 시간·유속 지도, 시간 재생, 구역별 표, 프로브, CSV·ASC 내보내기</td></tr>
+<tr><td>시간 전개</td><td>2D 천수 방정식, 유한체적 HLL + 정수압 재구성, 2차 정확도(MUSCL + Heun, 기본값)와 1차 중 선택. 면별 경계, 단면 유입, 초기 흐름, 범람 영역(수위 상승). WebGPU 계산, 없으면 CPU Worker</td></tr>
+<tr><td>결과</td><td>수심·최대 수심·도달 시간·유속 지도, 시간 재생, 구역별 표, 프로브, 물 닿은 지형과 건물 침수선 칠하기, CSV·ASC 내보내기</td></tr>
+<tr><td>문장 지시</td><td>규칙 해석기 우선, 모르는 문장과 결과 질문은 LLM(OpenAI 호환, 선택)</td></tr>
+<tr><td>저장</td><td>결과를 .swe 파일로 저장하고 계산 없이 다시 열기</td></tr>
 </table>
 <div class="card tip"><b class="t">목표</b>빠른 계산과 적당한 정합성(약 80%). 물보라, 충돌 압력, 수직 흐름은 보지 않습니다.</div>
 
 <h2 id="geom">2. 형상 → 계산 격자</h2>
 <p>좌표는 Rhino 월드 좌표(mm, z 위)로 받고, 지형 범위의 최소점을 원점으로 옮겨 m 단위로 계산합니다. GPU 단정밀도(float32)에서 큰 측량 좌표의 반올림 오차를 피하기 위해서입니다. 결과는 다시 월드 좌표로 내보냅니다.</p>
 <p>OBJ 그룹마다 역할을 정합니다: <b>지형·바닥</b>, <b>구조물</b>, <b>계산 제외</b>. 이름에 terrain, ground, floor, 지형, 바닥 등이 있으면 지형, 아니면 구조물이 기본값입니다.</p>
+<p>구조물 메쉬는 닫혀 있어야 합니다. 복셀은 수직선이 면을 지날 때마다 안팎을 바꿔 판정하므로, 구멍이 있으면 내부가 틀리게 잡힙니다. 불러올 때 꼭짓점을 0.1 mm 안에서 합친 뒤 모서리마다 붙은 면 수를 세어, 면이 하나뿐인 모서리(열린 모서리)가 있는 구조물 그룹을 경고에 띄웁니다. 지형은 열린 면이 정상이므로 검사하지 않습니다.</p>
 <h3 id="geom-terrain">2-1. 지형 높이</h3>
 <p>칸 중심을 지나는 수직선이 지형 삼각형과 만나는 가장 높은 점을 그 칸의 바닥 높이로 씁니다. 지형을 복셀로 만들지 않는 이유는, 완만한 경사가 계단이 되면 계단마다 가짜 웅덩이가 생기기 때문입니다.</p>
 <h3 id="geom-voxel">2-2. 구조물 복셀</h3>
@@ -85,7 +92,7 @@
 <li><b>범람 영역 (수위 상승)</b>: 화면에서 폴리라인으로 영역을 그립니다. 영역 경계 위 가장 낮은 지점 높이 L<sub>0</sub> 까지 영역 안을 채운 평평한 수면을 0 m 로 두고, 정한 시간 동안 수위를 L<sub>0</sub> + 상승량까지 선형으로 올린 뒤 유지합니다. 매 스텝 영역 안 칸의 수면이 목표 수위보다 낮으면 그 차이만큼 물을 넣습니다 (넣은 물은 부피 수지에 포함). 지형 데이터가 수면을 평평하게 담고 있어도, 그 수면을 0 m 로 보고 그 위의 상승만 다루므로 수면 아래 바닥 모양을 몰라도 됩니다.</li>
 </ul>
 
-<h2 id="render">5-0. 화면 표현</h2>
+<h2 id="render">5. 화면 표현</h2>
 <p>표현은 계산 결과를 바꾸지 않습니다. "계산 중 실시간 표시"를 끄면 화면 갱신을 줄여 계산이 빨라지고, 저장된 프레임으로 나중에 재생합니다.</p>
 <ul>
 <li><b>물 (사실적)</b>: 수심에 따라 투명도와 색이 바뀌고, 하늘 반사(Fresnel)와 햇빛 반짝임을 넣었습니다. 유속 방향으로 흘러가는 잔물결은 flow-map 방식, 프루드 수가 큰 곳(사류)은 흰 거품으로 표시합니다.</li>
@@ -95,26 +102,41 @@
 <li>수심·최대 수심·도달 시간·유속 색 지도는 "보기"에서 바꿉니다.</li>
 </ul>
 
-<h2 id="verify">5. 검증</h2>
-<p>시험 스크립트는 <code>node static/tests/run.mjs</code> (CPU) 와 <code>static/tests/gpu.html</code> (WebGPU 대 CPU) 입니다. 결과 수치는 <code>docs/reports/swe_stage1.md</code> 에 있습니다.</p>
+<h2 id="verify">6. 검증</h2>
+<p>시험 스크립트는 <code>node static/tests/run.mjs</code> (CPU, 결과는 <code>static/tests/results.json</code>) 와 <code>static/tests/gpu.html</code> (WebGPU 대 CPU) 입니다. 정합성 = 1 − 상대 오차로 봅니다.</p>
+<h3 id="verify-done">6-1. 해석해·내부 비교</h3>
 <table>
-<tr><th>시험</th><th>기준</th></tr>
-<tr><td>정지 수면 (울퉁불퉁한 바닥 + 섬)</td><td>유속 0, 수심 변화 0</td></tr>
-<tr><td>1D 댐 붕괴 마른 바닥 (Ritter) · 젖은 바닥 (Stoker)</td><td>해석해와 상대 L1 오차</td></tr>
-<tr><td>부피 보존 (문턱, 배수구, 열린 경계)</td><td>유입 = 저류 + 배수 + 유출</td></tr>
-<tr><td>빠른 판정 vs 시간 전개</td><td>충분히 긴 시간 뒤 침수 범위 IoU ≥ 0.8</td></tr>
-<tr><td>복셀화</td><td>0.1 m 벽 막힘, 문 열림, 필로티 아래 통과, 3 cm 문턱</td></tr>
-<tr><td>2차 정확도 Ritter · Stoker</td><td>1차보다 오차가 작을 것</td></tr>
-<tr><td>등류 수심 (단면 유입 + 하류 수위 경계)</td><td>Manning 등류 수심과 5% 이내</td></tr>
-<tr><td>GPU 대 CPU</td><td>같은 장면 수심 차이 (1차·2차)</td></tr>
+<tr><th>시험</th><th>기준</th><th>결과</th></tr>
+<tr><td>정지 수면 (울퉁불퉁한 바닥 + 섬)</td><td>유속 0, 수심 변화 0</td><td>유속 1e-15 m/s, 수심 변화 1e-16 m (1차·2차)</td></tr>
+<tr><td>댐 붕괴 마른 바닥 (Ritter, 400칸)</td><td>해석해와 상대 L1 오차</td><td>1차 0.75%, 2차 0.26%</td></tr>
+<tr><td>댐 붕괴 젖은 바닥 (Stoker, 400칸)</td><td>해석해와 상대 L1 오차</td><td>1차 0.82%, 2차 0.29%</td></tr>
+<tr><td>등류 수심 (2차, 단면 유입 + 하류 수위 경계)</td><td>Manning 등류 수심과 5% 이내</td><td>0.788 m 대 0.787 m</td></tr>
+<tr><td>부피 보존 (닫힘·열림·면별 경계, 문턱, 배수구)</td><td>유입 = 저류 + 배수 + 유출</td><td>상대 오차 4e-8</td></tr>
+<tr><td>빠른 판정 vs 시간 전개 (두 웅덩이 넘침, 30분)</td><td>침수 범위 IoU ≥ 0.8</td><td>IoU 1.0, 최대 수심 0.573 m 일치</td></tr>
+<tr><td>복셀화</td><td>0.1 m 벽 막힘, 문 열림, 필로티 아래 통과, 3 cm 문턱</td><td>모두 통과</td></tr>
+<tr><td>열린 메쉬 판정</td><td>한 면 없는 상자만 경고</td><td>통과</td></tr>
+<tr><td>GPU 대 CPU (1차·2차, 수위 경계, 범람 영역)</td><td>같은 장면 수심 차이</td><td>3e-8 ~ 1.4e-5 m, 범람 영역 1.1e-6 m</td></tr>
+</table>
+<div class="card warn"><b class="t">아직 확인하지 못한 것</b>GPU 대 CPU 비교는 소프트웨어 WebGPU(SwiftShader)에서 했습니다. 실제 GPU에서의 결과와 속도는 아직 재지 않았습니다.</div>
+<h3 id="verify-plan">6-2. 공개 벤치마크 (예정)</h3>
+<p>위 시험은 모두 해석해와 내부 비교입니다. 다른 홍수 모델이나 실험과 나란히 놓는 검증은 다음 순서로 할 예정입니다.</p>
+<table>
+<tr><th>자료</th><th>보는 것</th></tr>
+<tr><td>영국 환경청 2D 벤치마크 시험 1·2 (Néelz &amp; Pender 2013)</td><td>떨어진 웅덩이·범람원 웅덩이 채우기 → 빠른 판정과 시간 전개</td></tr>
+<tr><td>Soares-Frazão &amp; Zech (2007, 2008) 건물 하나 / 5×5 이상화 도시 실험</td><td>건물 앞 수위 상승, 건물 사이 흐름 → 복셀 건물과 시간 전개</td></tr>
+<tr><td>영국 환경청 시험 4·5 + LISFLOOD-FP 8.0 공개 결과</td><td>범람 전파와 최대 수심을 칸마다 비교 (ASC 형식)</td></tr>
 </table>
 
-<h2 id="chat">5-1. 문장 지시와 LLM</h2>
-<p>문장은 먼저 규칙 해석기가 읽고, 알아듣지 못하면 LLM(OpenAI 호환 <code>/chat/completions</code>)에 넘깁니다. 어느 쪽이든 결과는 같은 수정 지시 목록(set, add, zone, update, remove, clear, role, run, view)이며, 적용 전에 값의 범위와 대상 이름을 검사합니다. 검사에 걸리면 오류를 붙여 LLM 에 한 번 더 묻습니다.</p>
+<h2 id="chat">7. 문장 지시와 LLM</h2>
+<p>문장은 먼저 규칙 해석기가 읽고, 알아듣지 못하면 LLM(OpenAI 호환 <code>/chat/completions</code>)에 넘깁니다. 어느 쪽이든 결과는 같은 수정 지시 목록(set, add, zone, update, remove, clear, role, run, view)이며, 적용 전에 값의 범위와 대상 이름을 검사합니다. 검사에 걸리면 오류를 붙여 LLM 에 한 번 더 묻습니다. 방식은 규칙 우선(기본), LLM 만, 규칙만 중에서 고릅니다.</p>
 <p>위치는 "bld_09 남쪽 5 m 떨어진 곳"처럼 그룹 이름과 방향·거리로 줄 수 있고, 그룹의 경계 상자에서 좌표를 계산합니다. "몇 동 잠겨?" 같은 질문은 결과 요약(구조물별 최대 수심, 도달 시각, 유출량)으로 답하고, 규칙으로 답하지 못하면 요약을 LLM 에 넘겨 답하게 합니다.</p>
-<p>LLM 주소와 키는 이 브라우저에만 저장되며(키는 '키 저장'을 켰을 때만), 서버는 CORS 를 허용해야 합니다. 결과는 .swe 파일(격자, 형상, 설정, 압축한 프레임)로 저장해 계산 없이 다시 열 수 있습니다.</p>
+<p>LLM 주소와 키는 이 브라우저에만 저장되며(키는 '키 저장'을 켰을 때만), 브라우저에서 바로 부르므로 서버가 CORS 를 허용해야 합니다.</p>
 
-<h2 id="limits">6. 한계</h2>
+<h2 id="store">8. 결과 저장·불러오기</h2>
+<p>.swe 파일은 머리 정보(JSON: 설정, 유입·배수·범람 영역, 격자 정보, 형상)와 배열 묶음(바닥 높이, 막힌 칸, 얇은 벽 높이, 최대 수심, 도달 시간 등)을 이어 붙인 뒤 gzip 으로 압축한 것입니다. 시간 프레임은 수심을 uint16, 유속을 int16(cm/s)으로 줄여 저장합니다. 다시 열면 계산 없이 형상, 결과 지도, 시간 재생이 그대로 돌아옵니다.</p>
+<p>예: 예제 ① 233 프레임이 2.2 MB, 다시 열기 0.4 s, 최대 수심은 저장 전과 같습니다.</p>
+
+<h2 id="limits">9. 한계</h2>
 <ul>
 <li>수심 평균이라 벽에 부딪혀 튀는 물, 충격 압력, 수직 방향 흐름은 보지 않습니다.</li>
 <li>격자보다 좁은 틈(건물 사이 골목 등)은 막히거나 넓어질 수 있습니다. 복셀 화면으로 확인하고 격자를 줄이면 됩니다.</li>
@@ -122,13 +144,15 @@
 <li>2차 정확도에서도 충격파 선단은 2~3칸에 걸쳐 퍼집니다.</li>
 </ul>
 
-<h2 id="refs">7. 참고 문헌</h2>
+<h2 id="refs">10. 참고 문헌</h2>
 <ul>
 <li>Audusse, Bouchut, Bristeau, Klein, Perthame (2004) A fast and stable well-balanced scheme with hydrostatic reconstruction for shallow water flows, SIAM J. Sci. Comput. 25(6)</li>
 <li>Toro (2001) Shock-Capturing Methods for Free-Surface Shallow Flows, Wiley (HLL, 건조 선단 파속)</li>
-<li>Bates, Horritt, Fewtrell (2010) A simple inertial formulation of the shallow water equations for efficient two-dimensional flood inundation modelling, J. Hydrology 387</li>
-<li>Barnes, Callaghan, Wickert (2020) Computing water flow through complex landscapes, Part 3: Fill-Spill-Merge, Earth Surface Dynamics 9</li>
-<li>Environment Agency (2013) Benchmarking the latest generation of 2D hydraulic modelling packages, Report SC120002</li>
+<li>Barnes, Callaghan, Wickert (2021) Computing water flow through complex landscapes – Part 3: Fill–Spill–Merge: flow routing in depression hierarchies, Earth Surface Dynamics 9, 105–121</li>
+<li>Néelz, Pender (2013) Benchmarking the latest generation of 2D hydraulic modelling packages, Environment Agency Report SC120002</li>
+<li>Soares-Frazão, Zech (2007) Experimental study of dam-break flow against an isolated obstacle, J. Hydraulic Research 45, 27–36</li>
+<li>Soares-Frazão, Zech (2008) Dam-break flow through an idealised city, J. Hydraulic Research 46(5), 648–658</li>
+<li>Bates, Horritt, Fewtrell (2010) A simple inertial formulation of the shallow water equations for efficient two-dimensional flood inundation modelling, J. Hydrology 387 (보류한 고속 모드 후보, 지금은 쓰지 않음)</li>
 </ul>
 </main>
 </div>
