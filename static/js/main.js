@@ -5,7 +5,8 @@ import { buildGrid, autoDx, domainBox, cellOf, worldToGrid, cellsInRadius, WALL 
 import { fillSpill } from './fillspill.js';
 import { createRunner } from './runner.js';
 import { gpuAvailable, isSoftware } from './swe_gpu.js';
-import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker } from './view.js';
+import { drawModel, drawVoxels, drawCrests, drawBed, WaterLayer, Tracers, marker, tintWet, zoneLine } from './view.js';
+import { zoneSetup } from './floodzone.js';
 import { parse as parseRule, CHIPS } from './rules.js';
 import * as R from './results.js';
 
@@ -14,7 +15,7 @@ V.start();
 const DEF = { dx: 1, overlap: 0.5, thin: true, open: false, bc: { W: 'wall', E: 'wall', S: 'wall', N: 'wall' }, bcz: {}, order: 2, spin: 0, n: 0.03, tEnd: 1800, cfl: 0.4, hWet: 0.01, device: 'auto' };
 const BCN = { wall: '막힘', open: '열림', level: '수위 고정' };
 for (const k of ['W', 'E', 'S', 'N']) for (const [v, t] of Object.entries(BCN)) $('bc' + k).append(new Option(t, v));
-const S = { model: null, roles: [], name: '', G: null, P: { ...DEF }, sources: [], drains: [], probes: [], meshes: [], water: null, res: null, run: null, pick: null, undo: [], presets: [], seq: 1, mode: 'out' };
+const S = { zones: [], draft: null, model: null, roles: [], name: '', G: null, P: { ...DEF }, sources: [], drains: [], probes: [], meshes: [], water: null, res: null, run: null, pick: null, undo: [], presets: [], seq: 1, mode: 'out' };
 window.__S = S;
 window.__V = V;
 window.__R = R;
@@ -25,7 +26,7 @@ const note = (msg, err) => {
 };
 
 function snapshot() {
-  return JSON.stringify({ P: S.P, sources: S.sources, drains: S.drains, probes: S.probes.map((p) => ({ id: p.id, x: p.x, y: p.y })) });
+  return JSON.stringify({ P: S.P, sources: S.sources, drains: S.drains, zones: S.zones, probes: S.probes.map((p) => ({ id: p.id, x: p.x, y: p.y })) });
 }
 function pushUndo() {
   S.undo.push(snapshot());
@@ -38,6 +39,7 @@ function restore(js) {
   S.P = o.P;
   S.sources = o.sources;
   S.drains = o.drains;
+  S.zones = o.zones || [];
   S.probes = o.probes.map((p) => ({ ...p, t: [], h: [] }));
   syncForm();
   if (regrid && S.model) makeGrid();
@@ -215,6 +217,9 @@ function markers() {
   for (const s of S.sources) g.add(marker(V, 'source', ...local(s), Math.max(0.3, s.r || 0.3)));
   for (const d of S.drains) g.add(marker(V, 'drain', ...local(d), 0.3));
   for (const p of S.probes) g.add(marker(V, 'probe', ...local(p), 0.3));
+  const zp = (q) => local({ x: q[0], y: q[1] }, 0.4);
+  for (const z of S.zones) g.add(zoneLine(V, z.pts.map(zp), true));
+  if (S.draft && S.draft.length) g.add(zoneLine(V, S.draft.map(zp), false, 0xff9f43));
 }
 
 function listRow(L, o, desc, fields) {
@@ -267,6 +272,10 @@ function refresh() {
     listRow(sl, s, desc, f).onclick = () => { pushUndo(); S.sources.splice(k, 1); refresh(); };
   });
   $('srcCount').textContent = S.sources.length ? `${S.sources.length}개 · 합계 ${fmt(S.sources.reduce((a, s) => a + srcVolume(s), 0))} m³` : '';
+  const zl = $('zList');
+  zl.innerHTML = '';
+  S.zones.forEach((z, k) => listRow(zl, z, `꼭짓점 ${z.pts.length}개 · +${fmt(z.rise)} m / ${fmt(z.tRise / 60)}분`, [numField('상승 m', z, 'rise'), numField('상승 시간 분', z, 'tRise', 60)]).onclick = () => { pushUndo(); S.zones.splice(k, 1); refresh(); });
+  $('zCount').textContent = S.zones.length ? `${S.zones.length}개` : '';
   const dl = $('drList');
   dl.innerHTML = '';
   S.drains.forEach((d, k) => listRow(dl, d, `${fmt(d.Q)} L/s`, [numField('용량 L/s', d, 'Q')]).onclick = () => { pushUndo(); S.drains.splice(k, 1); refresh(); });
@@ -275,7 +284,7 @@ function refresh() {
   pl.innerHTML = '';
   S.probes.forEach((p, k) => listRow(pl, p, `(${fmt(p.x / 1000)}, ${fmt(p.y / 1000)}) m`).onclick = () => { S.probes.splice(k, 1); refresh(); R.plots(S); });
   $('prCount').textContent = S.probes.length ? `${S.probes.length}개` : '';
-  if (!S.sources.length) $('srcList').append(el('div', 'empty', '유입 위치가 없습니다. 화면에서 찍거나 문장으로 지정해 주세요.'));
+  if (!S.sources.length && !S.zones.length) $('srcList').append(el('div', 'empty', '유입 위치가 없습니다. 화면에서 찍거나, 범람 영역을 그리거나, 문장으로 지정해 주세요.'));
   warnings();
   markers();
 }
@@ -288,6 +297,7 @@ function estimate() {
   let hRef = 1.5;
   for (const s of S.sources) if (s.mode === 'volume' && s.T === 0) hRef = Math.max(hRef, s.V / (Math.PI * Math.max(s.r || 1, G.dx) ** 2));
   for (const L of S.lakes || []) hRef = Math.max(hRef, ((L.z - G.org[2]) / 1000 - G.zmin) * 0.7);
+  for (const z of S.zones) hRef = Math.max(hRef, 3 + (z.rise || 0));
   const dt = (S.P.cfl * G.dx) / (2.5 + Math.sqrt(9.81 * hRef));
   const steps = (S.P.tEnd + (S.P.spin || 0)) / dt;
   const cost = N * steps * (S.P.order === 2 ? 2.6 : 1);
@@ -321,10 +331,27 @@ function addAt(kind, X, Y, extra = {}) {
 
 function arm(kind) {
   S.pick = S.pick === kind ? null : kind;
-  for (const [k, id] of [['source', 'pickSrc'], ['drain', 'pickDrain'], ['probe', 'pickProbe']]) $(id).classList.toggle('armed', S.pick === k);
+  if (S.pick === 'zone') S.draft = [];
+  else if (S.draft) { S.draft = null; markers(); }
+  for (const [k, id] of [['source', 'pickSrc'], ['drain', 'pickDrain'], ['probe', 'pickProbe'], ['zone', 'pickZone']]) $(id).classList.toggle('armed', S.pick === k);
   $('gl').classList.toggle('pick', !!S.pick);
-  $('hud').textContent = S.pick ? '지형을 클릭해 위치를 지정해 주세요 (Esc 취소)' : '';
+  $('hud').textContent = S.pick === 'zone' ? '지형을 차례로 클릭해 범람 영역을 그리고, 더블클릭이나 Enter 로 닫아 주세요 (Backspace 한 점 지우기, Esc 취소)' : S.pick ? '지형을 클릭해 위치를 지정해 주세요 (Esc 취소)' : '';
 }
+function closeZone() {
+  if (!S.draft || S.draft.length < 3) return note('범람 영역은 꼭짓점이 3개 이상 필요합니다', true);
+  pushUndo();
+  S.zones.push({ id: 'z' + S.seq++, pts: S.draft.slice(), rise: 5, tRise: 900 });
+  S.draft = null;
+  arm('zone');
+  refresh();
+}
+$('pickZone').onclick = () => arm('zone');
+$('gl').addEventListener('dblclick', () => S.pick === 'zone' && closeZone());
+addEventListener('keydown', (e) => {
+  if (S.pick !== 'zone') return;
+  if (e.key === 'Enter') closeZone();
+  if (e.key === 'Backspace' && S.draft && S.draft.length) { S.draft.pop(); markers(); }
+});
 $('pickSrc').onclick = () => arm('source');
 $('pickDrain').onclick = () => arm('drain');
 $('pickProbe').onclick = () => arm('probe');
@@ -343,6 +370,12 @@ $('gl').addEventListener('pointerup', (e) => {
   if (!hit) return;
   const X = hit.point.x * 1000 + S.org[0];
   const Y = hit.point.y * 1000 + S.org[1];
+  if (S.pick === 'zone') {
+    const last = S.draft[S.draft.length - 1];
+    if (!last || Math.hypot(last[0] - X, last[1] - Y) > 1) S.draft.push([X, Y]);
+    markers();
+    return;
+  }
   if (S.pick) {
     addAt(S.pick, X, Y);
     arm(S.pick);
@@ -381,6 +414,11 @@ function solverCfg() {
     } else if (s.line) sources.push({ ...lineCells(s), hydro: hydroOf(s) });
     else sources.push({ cells, hydro: hydroOf(s) });
   }
+  const zs = S.zones.length ? zoneSetup(G, S.zones.map((z) => ({ poly: z.pts, rise: z.rise ?? 0, tRise: z.tRise ?? 900 }))) : null;
+  if (zs && zs.h0) {
+    h0 = h0 || new Float64Array(N);
+    for (let c = 0; c < N; c++) h0[c] = Math.max(h0[c], zs.h0[c]);
+  }
   for (const L of S.lakes || []) {
     h0 = h0 || new Float64Array(N);
     const zl = (L.z - G.org[2]) / 1000;
@@ -394,7 +432,7 @@ function solverCfg() {
   const drains = S.drains.map((d) => ({ cells: cellsFor({ ...d, r: 0 }), Q: d.Q / 1000 })).filter((d) => d.cells.length);
   const bc = {};
   for (const k of ['W', 'E', 'S', 'N']) bc[k] = { type: S.P.bc[k], z: S.P.bcz && S.P.bcz[k] != null ? (S.P.bcz[k] - G.org[2]) / 1000 : 0 };
-  return { n: S.P.n, cfl: S.P.cfl, open: S.P.open, bc, order: S.P.order, hWet: S.P.hWet, tEnd: S.P.tEnd, sources, drains, h0, dtMax: 5 };
+  return { n: S.P.n, cfl: S.P.cfl, open: S.P.open, bc, order: S.P.order, hWet: S.P.hWet, tEnd: S.P.tEnd, sources, drains, h0, stages: zs ? zs.zones.map((z) => z.stage) : [], zoneInfo: zs ? zs.zones : [], dtMax: 5 };
 }
 
 function ensureGrid() {
@@ -405,8 +443,8 @@ function ensureGrid() {
   }
   if (!S.G || S.G.dx !== S.P.dx || S.G.overlap !== S.P.overlap) makeGrid();
   if (!S.G) return false;
-  if (!S.sources.length) {
-    note('물 유입 위치가 없습니다', true);
+  if (!S.sources.length && !S.zones.length) {
+    note('물 유입 위치나 범람 영역이 없습니다', true);
     return false;
   }
   return true;
@@ -416,8 +454,15 @@ function runQuick() {
   if (!ensureGrid()) return;
   const src = S.sources.map((s) => ({ cells: cellsFor(s), V: srcVolume(s) }));
   const r = fillSpill(S.G, src.filter((q) => q.cells.length), { open: S.P.open });
+  if (S.zones.length) {
+    const zs = zoneSetup(S.G, S.zones.map((z) => ({ poly: z.pts, rise: z.rise ?? 0, tRise: z.tRise ?? 900 })));
+    for (const z of zs.zones) {
+      const L = z.L0 + (z.stage.level[1][1] - z.L0);
+      for (const c of z.cells) r.depth[c] = Math.max(r.depth[c], L - S.G.bed[c]);
+    }
+  }
   S.res = R.fromQuick(S, r);
-  note(`빠른 판정 ${r.ms.toFixed(0)} ms · 유입 ${fmt(r.vin)} m³ · 고임 ${fmt(r.stored)} m³ · 영역 밖 ${fmt(r.lost)} m³ · 웅덩이 ${r.lakes}곳${S.drains.length ? ' · 배수구는 빠른 판정에서 무시' : ''}`);
+  note(`빠른 판정 ${r.ms.toFixed(0)} ms · 유입 ${fmt(r.vin)} m³ · 고임 ${fmt(r.stored)} m³ · 영역 밖 ${fmt(r.lost)} m³ · 웅덩이 ${r.lakes}곳${S.drains.length ? ' · 배수구는 빠른 판정에서 무시' : ''}${S.zones.length ? ' · 범람 영역은 목표 수위까지 채운 모습만 표시 (넘쳐 흐르는 과정은 시간 전개에서)' : ''}`);
   R.show(S, V, $('field').value);
 }
 
@@ -544,6 +589,8 @@ function applyVis() {
 }
 for (const id of ['vModel', 'vVox', 'vCrest', 'vBed', 'vWater', 'vTr']) $(id).onchange = applyVis;
 $('zScale').onchange = () => { V.scene.scale.z = +$('zScale').value; };
+S.paintWet = () => tintWet(S.meshes, S.G, S.res && S.res.hmax, S.P.hWet, $('vWetT').checked && S.mode === 'out');
+$('vWetT').onchange = () => S.paintWet();
 let lastAnim = performance.now();
 const anim = (now) => {
   const dt = Math.min(0.1, (now - lastAnim) / 1000);
@@ -590,6 +637,7 @@ async function loadPreset(id, withCase) {
   if (p.roles) S.model.groups.forEach((g, i) => p.roles[g] && (S.roles[i] = p.roles[g]));
   S.undo = [];
   S.lakes = [];
+  S.zones = [];
   S.sources = [];
   S.drains = [];
   S.probes = [];
@@ -601,6 +649,7 @@ async function loadPreset(id, withCase) {
     S.drains = (p.drains || []).map((d) => ({ id: 'd' + S.seq++, ...d }));
     S.probes = (p.probes || []).map(([x, y]) => ({ id: 'p' + S.seq++, x, y, t: [], h: [] }));
     S.lakes = p.lakes || [];
+    S.zones = (p.floodZones || []).map((z) => ({ id: 'z' + S.seq++, pts: z.poly, rise: z.rise, tRise: z.tRise }));
   } else S.P.dx = p.dx;
   syncForm();
   showModel(true);
@@ -619,6 +668,7 @@ function setMode(m) {
   $('indoorPanel').hidden = m !== 'in';
   $('runQuick').disabled = m !== 'out';
   $('runTime').disabled = m !== 'out' || !!S.run;
+  if (S.paintWet) S.paintWet();
   $('subtitle').textContent = m === 'out' ? '천수 방정식 · 지형 침수 (Outdoor)' : 'SPH · 실내 침수 (Indoor) — 준비 중';
   for (const g of ['water', 'voxels', 'crests', 'bed', 'tracers']) V.group(g).visible = m === 'out' && $({ water: 'vWater', voxels: 'vVox', crests: 'vCrest', bed: 'vBed', tracers: 'vTr' }[g]).checked;
 }

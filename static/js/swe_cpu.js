@@ -17,6 +17,12 @@ export function hydroAt(tab, t) {
   return 0;
 }
 
+export function stageAt(tb, t) {
+  if (t >= tb[tb.length - 1][0]) return tb[tb.length - 1][1];
+  if (t <= tb[0][0]) return tb[0][1];
+  return hydroAt(tb, t);
+}
+
 export function bcOf(cfg) {
   const d = cfg.open ? 'open' : 'wall';
   const out = {};
@@ -44,7 +50,10 @@ export function prepare(G, cfg) {
   });
   const drain = new Float32Array(N);
   for (const d of cfg.drains || []) for (const c of d.cells) drain[c] += d.Q / d.cells.length;
-  return { src, sid, drain, tabs, bc: bcOf(cfg) };
+  const zid = new Float32Array(N);
+  const stages = (cfg.stages || (cfg.stage ? [cfg.stage] : [])).slice(0, 4).map((z) => z.level.slice().sort((a, b) => a[0] - b[0]));
+  (cfg.stages || (cfg.stage ? [cfg.stage] : [])).slice(0, 4).forEach((z, k) => { for (const c of z.cells) zid[c] = k + 1; });
+  return { src, sid, drain, tabs, bc: bcOf(cfg), zid, stages };
 }
 
 const minmod = (a, b) => (a * b <= 0 ? 0 : Math.abs(a) < Math.abs(b) ? a : b);
@@ -72,7 +81,7 @@ export class SWECPU {
     this.vdrain = 0;
     this.vbound = 0;
     this.vforce = 0;
-    this.stage = cfg.stage ? { cells: Int32Array.from(cfg.stage.cells), tab: cfg.stage.level.slice().sort((a, b) => a[0] - b[0]) } : null;
+    this.stages = (cfg.stages || (cfg.stage ? [cfg.stage] : [])).slice(0, 4).map((z) => ({ cells: Int32Array.from(z.cells), tab: z.level.slice().sort((a, b) => a[0] - b[0]) }));
     this.v0 = this.stored();
     this.fx = new Float64Array((G.nx + 1) * G.ny * 5);
     this.fy = new Float64Array(G.nx * (G.ny + 1) * 5);
@@ -318,12 +327,12 @@ export class SWECPU {
       hu[c] = HU;
       hv[c] = HV;
     }
-    if (this.stage) {
-      const tb = this.stage.tab;
-      const L = this.t + dt >= tb[tb.length - 1][0] ? tb[tb.length - 1][1] : hydroAt(tb, this.t + dt);
+    for (const zs of this.stages) {
+      const tb = zs.tab;
+      const L = stageAt(tb, this.t + dt);
       const bed = this.G.bed;
       let add = 0;
-      for (const c of this.stage.cells) {
+      for (const c of zs.cells) {
         const need = L - bed[c] - h[c];
         if (need > 0) {
           h[c] += need;

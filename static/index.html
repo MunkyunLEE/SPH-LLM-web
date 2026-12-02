@@ -38,6 +38,9 @@
       <h2>물 유입 <small id="srcCount"></small></h2>
       <div id="srcList" class="list"></div>
       <div class="row two"><button id="pickSrc" class="ghost" type="button">화면에서 위치 찍기</button><button id="pickDrain" class="ghost" type="button">배수구 찍기</button></div>
+      <h2>범람 영역 <small id="zCount"></small></h2>
+      <div id="zList" class="list"></div>
+      <div class="row"><button id="pickZone" class="ghost" type="button">범람 영역 편집 (폴리라인)</button></div>
       <h2>배수구 <small id="drCount"></small></h2>
       <div id="drList" class="list"></div>
       <h2>프로브 <small id="prCount"></small></h2>
@@ -90,6 +93,7 @@
         <label class="check"><input id="vBed" type="checkbox"> 계산 바닥</label>
         <label class="check"><input id="vWater" type="checkbox" checked> 물</label>
         <label class="check"><input id="vTr" type="checkbox" checked> 흐름 입자</label>
+        <label class="check"><input id="vWetT" type="checkbox" checked> 물 닿은 곳 색칠</label>
         <label>높이 배율<select id="zScale"><option value="1">×1</option><option value="1.5">×1.5</option><option value="2">×2</option><option value="3">×3</option><option value="5">×5</option></select></label>
         <button id="fit" class="ghost" type="button">전체 보기</button>
         <button id="shot" class="ghost" type="button">PNG</button>

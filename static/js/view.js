@@ -444,3 +444,43 @@ export function marker(V, kind, x, y, z, r) {
   m.renderOrder = 9;
   return m;
 }
+
+export function tintWet(meshes, G, hmax, hw, on) {
+  for (const m of meshes) {
+    if (!m.userData.terrain) continue;
+    const g = m.geometry;
+    const col = g.attributes.color;
+    if (!col) continue;
+    if (!m.userData.base) m.userData.base = col.array.slice();
+    const B = m.userData.base;
+    const C = col.array;
+    const P = g.attributes.position.array;
+    for (let v = 0; v < P.length / 3; v++) {
+      let k = 0;
+      if (on && hmax && G) {
+        const i = Math.floor(P[3 * v] / G.dx), j = Math.floor(P[3 * v + 1] / G.dx);
+        let mx = 0;
+        for (let dj = -1; dj <= 0; dj++) for (let di = -1; di <= 0; di++) {
+          const ii = Math.min(G.nx - 1, Math.max(0, i + di)), jj = Math.min(G.ny - 1, Math.max(0, j + dj));
+          mx = Math.max(mx, hmax[jj * G.nx + ii]);
+        }
+        if (mx > hw) k = 0.45 + 0.4 * Math.min(1, mx / 2);
+      }
+      C[3 * v] = B[3 * v] * (1 - k) + 0.28 * k;
+      C[3 * v + 1] = B[3 * v + 1] * (1 - k) + 0.24 * k;
+      C[3 * v + 2] = B[3 * v + 2] * (1 - k) + 0.2 * k;
+    }
+    col.needsUpdate = true;
+  }
+}
+
+export function zoneLine(V, pts, closed, color = 0xffd84d) {
+  const p = [];
+  for (const q of pts) p.push(q[0], q[1], q[2]);
+  if (closed && pts.length > 2) p.push(pts[0][0], pts[0][1], pts[0][2]);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(p), 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color, depthTest: false, transparent: true }));
+  l.renderOrder = 10;
+  return l;
+}

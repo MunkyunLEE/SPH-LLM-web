@@ -1,8 +1,8 @@
 import { WALL } from './grid.js';
-import { G_ACC, hydroAt, prepare, HDRY } from './swe_cpu.js';
+import { G_ACC, hydroAt, prepare, HDRY, stageAt } from './swe_cpu.js';
 
 const WGSL = /* wgsl */ `
-struct P { nx:u32, ny:u32, order:u32, ns:u32, dx:f32, g:f32, n2:f32, cfl:f32, dtMax:f32, tEnd:f32, hWet:f32, wall:f32, oCx:u32, oCy:u32, oSrc:u32, oDr:u32, oSid:u32, p0:u32, p1:u32, p2:u32, bct:vec4u, bcz:vec4f, hy:array<vec4u, 8> };
+struct P { nx:u32, ny:u32, order:u32, ns:u32, dx:f32, g:f32, n2:f32, cfl:f32, dtMax:f32, tEnd:f32, hWet:f32, wall:f32, oCx:u32, oCy:u32, oSrc:u32, oDr:u32, oSid:u32, p0:u32, p1:u32, p2:u32, bct:vec4u, bcz:vec4f, hy:array<vec4u, 8>, zy:array<vec4u, 4>, oZid:u32, nz:u32, q2:u32, q3:u32 };
 struct St { fin:u32, rk:u32, q0:u32, q1:u32 };
 struct F { f:vec3f, pl:f32, pr:f32 };
 struct R { h:f32, u:f32, v:f32, z:f32 };
@@ -224,6 +224,16 @@ fn step(@builtin(global_invocation_id) id:vec3u) {
     HV = HV / (1.0 + dt * cf);
     atomicMax(&amax[0], bitcast<u32>(max(abs(HU), abs(HV)) / H + sqrt(p.g * H)));
   }
+  if (p.nz > 0u && z < p.wall * 0.5) {
+    let zi = u32(geo[p.oZid + c]);
+    if (zi > 0u) {
+      let need = ctl[15u + zi] - z - H;
+      if (need > 0.0) {
+        H = H + need;
+        atomicMax(&amax[0], bitcast<u32>(max(abs(HU), abs(HV)) / H + sqrt(p.g * H)));
+      }
+    }
+  }
   let out = vec4f(H, HU, HV, 0.0);
   if (st.rk == 1u) { s0[c] = out; } else { sOut[c] = out; }
   if (H > res[c]) { res[c] = H; }
@@ -232,6 +242,21 @@ fn step(@builtin(global_invocation_id) id:vec3u) {
     let m = length(vec2f(HU, HV)) / H;
     if (m > res[2u * N0 + c]) { res[2u * N0 + c] = m; }
   }
+}
+
+fn stg(k:u32, t:f32) -> f32 {
+  let o = p.zy[k].x;
+  let n = p.zy[k].y;
+  if (t <= geo[o]) { return geo[o + 1u]; }
+  for (var m = 1u; m < n; m = m + 1u) {
+    let a = vec2f(geo[o + 2u * (m - 1u)], geo[o + 2u * (m - 1u) + 1u]);
+    let b = vec2f(geo[o + 2u * m], geo[o + 2u * m + 1u]);
+    if (t <= b.x) {
+      if (b.x > a.x) { return a.y + (b.y - a.y) * (t - a.x) / (b.x - a.x); }
+      return b.y;
+    }
+  }
+  return geo[o + 2u * (n - 1u) + 1u];
 }
 
 fn hyd(k:u32, t:f32) -> f32 {
@@ -265,6 +290,7 @@ fn fin() {
   if (t + dn > p.tEnd) { dn = max(p.tEnd - t, 0.0); }
   if (t >= p.tEnd - 1e-6) { dn = 0.0; }
   for (var k = 0u; k < p.ns; k = k + 1u) { ctl[8u + k] = hyd(k, t); }
+  for (var k = 0u; k < p.nz; k = k + 1u) { ctl[16u + k] = stg(k, t + dn); }
   ctl[0] = t;
   ctl[1] = dn;
 }
@@ -311,11 +337,16 @@ export class SWEGPU {
     this.tabs = pr.tabs;
     const nCx = (nx - 1) * ny;
     const nCy = nx * (ny - 1);
-    const oCx = N, oCy = oCx + nCx, oSrc = oCy + nCy, oDr = oSrc + N, oSid = oDr + N, oHy = oSid + N;
+    const oCx = N, oCy = oCx + nCx, oSrc = oCy + nCy, oDr = oSrc + N, oSid = oDr + N, oZid = oSid + N, oHy = oZid + N;
     const hyOff = [];
     let len = oHy;
     for (const tb of this.tabs) {
       hyOff.push([len, tb.length]);
+      len += 2 * tb.length;
+    }
+    const zyOff = [];
+    for (const tb of pr.stages) {
+      zyOff.push([len, tb.length]);
       len += 2 * tb.length;
     }
     const geo = new Float32Array(len + 2);
@@ -325,7 +356,9 @@ export class SWEGPU {
     geo.set(pr.src, oSrc);
     geo.set(pr.drain, oDr);
     geo.set(pr.sid, oSid);
+    geo.set(pr.zid, oZid);
     this.tabs.forEach((tb, s) => tb.forEach(([t, q], k) => { geo[hyOff[s][0] + 2 * k] = t; geo[hyOff[s][0] + 2 * k + 1] = q; }));
+    pr.stages.forEach((tb, s) => tb.forEach(([t, q], k) => { geo[zyOff[s][0] + 2 * k] = Math.min(t, 3e8); geo[zyOff[s][0] + 2 * k + 1] = q; }));
     const U = GPUBufferUsage;
     const mk = (size, usage) => dev.createBuffer({ size: Math.max(16, Math.ceil(size / 16) * 16), usage });
     this.bGeo = mk(geo.byteLength, U.STORAGE | U.COPY_DST);
@@ -348,17 +381,18 @@ export class SWEGPU {
       if (st[4 * c] > this.cfg.hWet) r0[N + c] = 0;
     }
     dev.queue.writeBuffer(this.bRes, 0, r0);
-    this.bCtl = mk(64, U.STORAGE | U.COPY_DST | U.COPY_SRC);
+    this.bCtl = mk(128, U.STORAGE | U.COPY_DST | U.COPY_SRC);
     let s0 = 0;
     for (let c = 0; c < N; c++) if (st[4 * c] > 1e-6) s0 = Math.max(s0, Math.max(Math.abs(st[4 * c + 1]), Math.abs(st[4 * c + 2])) / st[4 * c] + Math.sqrt(G_ACC * st[4 * c]));
     const dt0 = Math.min(this.cfg.cfl * G.dx / Math.max(s0, Math.sqrt(G_ACC * 0.05)), this.cfg.dtMax);
-    const c0 = new Float32Array(16);
+    const c0 = new Float32Array(32);
     c0[1] = dt0;
     this.tabs.forEach((tb, k) => (c0[8 + k] = hydroAt(tb, 0)));
+    pr.stages.forEach((tb, k) => (c0[16 + k] = stageAt(tb, dt0)));
     dev.queue.writeBuffer(this.bCtl, 0, c0);
     this.bMax = mk(16, U.STORAGE | U.COPY_DST);
     dev.queue.writeBuffer(this.bMax, 0, new Uint32Array(4));
-    const pu = new ArrayBuffer(240);
+    const pu = new ArrayBuffer(320);
     const pv = new DataView(pu);
     [nx, ny, this.cfg.order, this.tabs.length].forEach((v, k) => pv.setUint32(4 * k, v, true));
     [G.dx, G_ACC, this.cfg.n * this.cfg.n, this.cfg.cfl, this.cfg.dtMax, this.cfg.tEnd, this.cfg.hWet, WALL].forEach((v, k) => pv.setFloat32(16 + 4 * k, v, true));
@@ -368,7 +402,10 @@ export class SWEGPU {
       pv.setFloat32(96 + 4 * k, pr.bc[s].z, true);
     });
     hyOff.forEach(([o, n], k) => { pv.setUint32(112 + 16 * k, o, true); pv.setUint32(116 + 16 * k, n, true); });
-    this.bP = mk(240, U.UNIFORM | U.COPY_DST);
+    zyOff.forEach(([o, n], k) => { pv.setUint32(240 + 16 * k, o, true); pv.setUint32(244 + 16 * k, n, true); });
+    pv.setUint32(304, oZid, true);
+    pv.setUint32(308, zyOff.length, true);
+    this.bP = mk(320, U.UNIFORM | U.COPY_DST);
     dev.queue.writeBuffer(this.bP, 0, pu);
     const stg = (fin, rk) => {
       const b = mk(16, U.UNIFORM | U.COPY_DST);

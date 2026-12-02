@@ -41,6 +41,7 @@ export function ingest(S, res, st, due) {
   if (now - res.lastPlot > 800) {
     res.lastPlot = now;
     plots(S);
+    if (S.paintWet) S.paintWet();
   }
 }
 
@@ -230,6 +231,7 @@ export function show(S, V, f) {
   if (res.live) render(S, TIMEF.includes(f) ? f : 'water', res.h, null, res.hu, res.hv);
   else if (TIMEF.includes(f) && fr) render(S, f, fr.h, f === 'h' ? lockHi(S, res) : null, fr.hu, fr.hv);
   else render(S, f, fr ? fr.h : res.h, null, fr && fr.hu, fr && fr.hv);
+  if (S.paintWet) S.paintWet();
   if (!res.live) {
     summary(S, res);
     plots(S);

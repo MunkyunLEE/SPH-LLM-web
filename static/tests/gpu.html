@@ -64,6 +64,17 @@ try {
     out.push({ name: 'GPU 2차 등류 (단면 유입 + 하류 수위)', relL1_vs_cpu: eC / ref, hn, gpu_h: hm / k });
   }
   {
+    const G = synthGrid(120, 90, 1, (x, y) => { const r = Math.hypot(x - 40, y - 45); return Math.min(3 + 0.002 * r * r, 6 + 0.02 * x) + (x > 70 ? -0.03 * (x - 70) : 0); });
+    const cells = []; for (let c = 0; c < G.nx * G.ny; c++) { const x = (c % G.nx) + 0.5, y = Math.floor(c / G.nx) + 0.5; if (Math.hypot(x - 40, y - 45) < 20) cells.push(c); }
+    const h0 = new Float64Array(G.nx * G.ny); for (const c of cells) h0[c] = Math.max(0, 4 - G.bed[c]);
+    const cfg = { n: 0.03, order: 2, h0, bc: { W: { type: 'wall' }, E: { type: 'open' }, S: { type: 'wall' }, N: { type: 'wall' } }, stages: [{ cells, level: [[0, 4], [300, 7], [1e9, 7]] }] };
+    const g = await runGPU(G, cfg, 600);
+    const c = new SWECPU(G, { ...cfg, tEnd: 600 }); c.run(600);
+    let eC = 0, ref = 0, i = 0, u = 0;
+    for (let q = 0; q < g.h.length; q++) { eC += Math.abs(g.h[q] - c.h[q]); ref += c.h[q]; const A = g.h[q] > 0.03, B = c.h[q] > 0.03; if (A && B) i++; if (A || B) u++; }
+    out.push({ name: 'GPU 2차 수위 상승 범람 영역', relL1_vs_cpu: eC / ref, IoU: i / u, cpu_balance_err: c.balance().err / c.balance().vin });
+  }
+  {
     const n = 128, G = synthGrid(n, n, 1, (x, y) => 0.002 * x + 0.5 * Math.sin(x / 37) * Math.cos(y / 41));
     const src = cellsInRadius(G, 64 * n + 20, 3);
     const g = await runGPU(G, { n: 0.035, open: true, sources: [{ cells: src }], hydro: [[0, 20], [600, 20]] }, 600);
